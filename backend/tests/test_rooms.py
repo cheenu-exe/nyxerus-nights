@@ -92,3 +92,45 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
                     for ws in [h,v,t]:
                         assert ws.receive_json()["type"]=="CLOSED"
         assert client.get("/api/rooms/"+code,headers=headers("viewer")).status_code==404
+
+
+def test_admin_upload_progress(monkeypatch):
+    """Mock storage, not progress: exercise actual file staging and callback math."""
+    from uuid import uuid4
+    from types import SimpleNamespace
+    from app import media, upload_progress
+    Base.metadata.create_all(engine)
+    def fake_identity(token):
+        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+    monkeypatch.setattr(security,"verify_token",fake_identity)
+    upload_id=str(uuid4())
+    route="/api/movies/uploads/"+upload_id
+    host={"Authorization":"Bearer host"}
+    viewer={"Authorization":"Bearer viewer"}
+    content=b"rights-cleared-test-bytes"
+    probe=b'{"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080}],"format":{"duration":"10","bit_rate":"100"}}'
+    monkeypatch.setattr(media.subprocess,"run",lambda *args,**kwargs: SimpleNamespace(stdout=probe))
+    class FakeStorage:
+        def upload_file(self,path,bucket,key,ExtraArgs,Callback):
+            assert Path(path).read_bytes()==content
+            assert upload_progress.read("host",upload_id)=={"stage":"saving","loaded":0,"total":len(content)}
+            Callback(8)
+            assert upload_progress.read("host",upload_id)["loaded"]==8
+            Callback(-2)  # boto retries can correct the number of transferred bytes
+            Callback(len(content)-6)
+            assert upload_progress.read("host",upload_id)["loaded"]==len(content)
+            assert upload_progress.read("viewer",upload_id) is None
+    monkeypatch.setattr(media,"client",lambda:FakeStorage())
+    with TestClient(main.app) as client:
+        assert client.get(route,headers=host).status_code==404
+        assert client.get(route,headers=viewer).status_code==403
+        result=client.post("/api/movies/upload",headers=host,files={"file":("test.mp4",content,"video/mp4")},data={"title":"Test upload","rights_confirmed":"true","upload_id":upload_id})
+        assert result.status_code==201,result.text
+        assert result.json()["file_size"]==len(content)
+        assert client.get(route,headers=host).json()=={"stage":"complete","loaded":len(content),"total":len(content)}
+        assert client.get(route,headers=viewer).status_code==403
+        assert client.post("/api/movies/upload",headers=host,files={"file":("test.mp4",content,"video/mp4")},data={"title":"Duplicate","rights_confirmed":"true","upload_id":upload_id}).status_code==409
+        bad_id=str(uuid4())
+        failed=client.post("/api/movies/upload",headers=host,files={"file":("bad.txt",b"test","text/plain")},data={"title":"Invalid","rights_confirmed":"true","upload_id":bad_id})
+        assert failed.status_code==400
+        assert client.get("/api/movies/uploads/"+bad_id,headers=host).json()["stage"]=="failed"

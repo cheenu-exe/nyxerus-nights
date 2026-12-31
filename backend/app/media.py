@@ -22,7 +22,7 @@ def client():
 def public_movie(m):
     return {key: getattr(m,key) for key in ("id","title","description","poster_url","file_size","duration","resolution","video_codec","audio_codec","bitrate","mime_type","sha256")}
 
-def upload(file: UploadFile, title: str, description: str):
+def upload(file: UploadFile, title: str, description: str, on_saving=None, on_bytes=None):
     cfg = settings()
     suffix = Path(file.filename or "").suffix.lower()
     types = {".mp4":"video/mp4",".webm":"video/webm",".mkv":"video/x-matroska",".mov":"video/quicktime"}
@@ -51,7 +51,9 @@ def upload(file: UploadFile, title: str, description: str):
         except (subprocess.SubprocessError,ValueError,KeyError,StopIteration,OSError):
             raise HTTPException(422,"Unable to inspect video")
         storage=client()
-        storage.upload_file(path,cfg.r2_bucket,key,ExtraArgs={"ContentType":types[suffix],"Metadata":{"sha256":digest.hexdigest()}})
+        if on_saving:
+            on_saving(size)
+        storage.upload_file(path,cfg.r2_bucket,key,ExtraArgs={"ContentType":types[suffix],"Metadata":{"sha256":digest.hexdigest()}},Callback=on_bytes)
         return Movie(title=title,description=description,object_key=key,file_size=size,duration=duration,
             resolution=f"{video['width']}x{video['height']}",video_codec=video["codec_name"],audio_codec=audio.get("codec_name","none"),
             bitrate=int(metadata["format"].get("bit_rate",0)),mime_type=types[suffix],sha256=digest.hexdigest())

@@ -7,6 +7,7 @@ import time
 import threading
 from collections import defaultdict
 from datetime import timedelta
+from uuid import UUID
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -17,6 +18,7 @@ from .db import db, Session, User, Movie, Room, Participant, RoomInvite, State, 
 from .security import current_user, require_admin, verify_token, upsert_user, hash_password, check_password, is_admin
 from .media import upload, public_movie, signed_url, client
 from .sync import transition, snapshot
+from . import upload_progress
 
 app = FastAPI(title="Nyxerus Nights")
 app.add_middleware(CORSMiddleware,allow_origins=[settings().frontend_origin],allow_methods=["GET","POST","DELETE","PATCH"],allow_headers=["Authorization","Content-Type"])
@@ -128,16 +130,36 @@ def movie(movie_id:str,user:User=Depends(require_admin),s:DBSession=Depends(db))
     if not m: raise HTTPException(404,"Movie not found")
     return public_movie(m)
 
+@app.get("/api/movies/uploads/{upload_id}")
+def movie_upload_progress(upload_id:UUID,user:User=Depends(require_admin)):
+    progress=upload_progress.read(user.id,str(upload_id))
+    if progress is None:
+        raise HTTPException(404,"Upload not started or no longer available")
+    return progress
+
 @app.post("/api/movies/upload",status_code=201)
-def upload_movie(file:UploadFile=File(...),title:str=Form(...,min_length=1,max_length=200),description:str=Form("",max_length=2000),rights_confirmed:bool=Form(False),user:User=Depends(require_admin),s:DBSession=Depends(db)):
+def upload_movie(file:UploadFile=File(...),title:str=Form(...,min_length=1,max_length=200),description:str=Form("",max_length=2000),rights_confirmed:bool=Form(False),upload_id:UUID|None=Form(None),user:User=Depends(require_admin),s:DBSession=Depends(db)):
     if not rights_confirmed: raise HTTPException(400,"Confirm authorization to share this media")
-    m=upload(file,title,description)
-    s.add(m)
-    try: s.commit()
+    key=str(upload_id) if upload_id else None
+    if key and not upload_progress.start(user.id,key):
+        raise HTTPException(409,"Upload ID already in use")
+    def update(name,total=None):
+        if key: upload_progress.stage(user.id,key,name,total)
+    def bytes_sent(amount):
+        if key: upload_progress.advance(user.id,key,amount)
+    try:
+        m=upload(file,title,description,on_saving=lambda size:update("saving",size),on_bytes=bytes_sent)
+        update("finalizing")
+        s.add(m)
+        try: s.commit()
+        except Exception:
+            client().delete_object(Bucket=settings().r2_bucket,Key=m.object_key)
+            raise
+        update("complete")
+        return public_movie(m)
     except Exception:
-        client().delete_object(Bucket=settings().r2_bucket,Key=m.object_key)
+        update("failed")
         raise
-    return public_movie(m)
 
 @app.delete("/api/movies/{movie_id}")
 def delete_movie(movie_id:str,user:User=Depends(require_admin),s:DBSession=Depends(db)):
