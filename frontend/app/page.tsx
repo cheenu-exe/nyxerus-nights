@@ -3,7 +3,7 @@
 import {useEffect,useRef,useState,useCallback} from "react";
 import {ArrowLeft,ArrowRight,ArrowUpRight,Check,ChevronDown,Clapperboard,Film,Headphones,Home as HomeIcon,Library,Link2,LoaderCircle,LogOut,Orbit,Plus,Search,Settings2,Sparkles,Upload,Users,X,HardDrive,FileVideo} from "lucide-react";
 import type {Session} from "@supabase/supabase-js";
-import {supabase,api,uploadWithProgress} from "../lib/api";
+import {supabase,api,uploadWithProgress,UploadHttpError} from "../lib/api";
 import {Movie,Room,RoomMode,RoomSummary,User,formatTime} from "../lib/types";
 import WatchRoom from "../components/WatchRoom";
 import UploadProgress,{type UploadStatus,type StorageProgress} from "../components/UploadProgress";
@@ -98,20 +98,57 @@ export default function Home(){
   e.preventDefault();if(!token||!admin||uploadActive.current)return;
   if(!uploadFile){setError("Choose a video file first.");return}
   if(!/\.(mp4|webm|mkv|mov)$/i.test(uploadFile.name)){setError("Choose an MP4, WebM, MKV or MOV file.");return}
-  const data=new FormData(e.currentTarget),uploadId=crypto.randomUUID();data.set("file",uploadFile);data.set("upload_id",uploadId);
-  const controller=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined,stopped=false;
+  const data=new FormData(e.currentTarget),uploadId=crypto.randomUUID();data.set("file",uploadFile);data.set("upload_id",uploadId);data.set("background","true");
+  const controller=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined,stopped=false,sent=false,polling=false;
+  let latest:StorageProgress|null=null,lastSeen=0;
   uploadActive.current=true;setUploading(true);setBusy(true);setError("");setNotice("");
   setUploadStatus({transfer:{loaded:0,total:null},sent:false,storage:null,error:null,complete:false});
   async function poll(){
    if(stopped)return;
-   try{const progress=await api<StorageProgress>("/api/movies/uploads/"+uploadId,token!,{signal:controller.signal,cache:"no-store"});if(!stopped)setUploadStatus(old=>old?{...old,storage:progress}:old)}catch{}
+   const requestController=new AbortController();
+   const cancel=()=>requestController.abort();controller.signal.addEventListener("abort",cancel,{once:true});
+   const timeout=setTimeout(cancel,10000);
+   try{
+    const progress=await api<StorageProgress>("/api/movies/uploads/"+uploadId,token!,{signal:requestController.signal,cache:"no-store"});
+    if(!stopped){latest=progress;lastSeen=Date.now();setUploadStatus(old=>old?{...old,storage:progress,reconnecting:false}:old)}
+   }catch{}finally{clearTimeout(timeout);controller.signal.removeEventListener("abort",cancel)}
    if(!stopped)timer=setTimeout(poll,1000);
   }
+  function beginPolling(){if(!polling){polling=true;void poll()}}
+  async function waitForResult():Promise<Movie>{
+   const started=Date.now();
+   for(;;){
+    const progress=latest as StorageProgress|null;
+    if(progress?.stage==="complete"){
+     if(progress.movie)return progress.movie;
+     throw Error("The server reports that the upload completed. Refresh your collection before uploading again.");
+    }
+    if(progress?.stage==="failed")throw Error(progress.error||"The server could not finish the upload. Check the Render logs.");
+    // Status may initially be absent while an interrupted request is being staged.
+    // Do not re-upload automatically: a file could still be saving in R2.
+    if(Date.now()-(lastSeen||started)>90000)throw Error("The server could not confirm the upload. Check your collection and Render logs before retrying.");
+    await new Promise(resolve=>setTimeout(resolve,500));
+   }
+  }
   try{
-   const movie=await uploadWithProgress<Movie>("/api/movies/upload",token,data,(loaded,total)=>setUploadStatus(old=>old?{...old,transfer:{loaded,total}}:old),()=>{setUploadStatus(old=>old?{...old,sent:true}:old);void poll()});
-   setUploadStatus(old=>old?{...old,sent:true,complete:true}:old);setMovies(old=>[movie,...old.filter(m=>m.id!==movie.id)]);
+   let movie:Movie;
+   let receipt:Movie|{accepted:true;upload_id:string}|null=null;
+   try{
+    receipt=await uploadWithProgress<Movie|{accepted:true;upload_id:string}>("/api/movies/upload",token,data,
+     (loaded,total)=>setUploadStatus(old=>old?{...old,transfer:{loaded,total}}:old),
+     ()=>{sent=true;setUploadStatus(old=>old?{...old,sent:true}:old);beginPolling()});
+   }catch(e){
+    // If the response was interrupted after sending, the upload may still succeed.
+    // A known server rejection should be displayed immediately, not treated as a disconnect.
+    const recover=sent&&(!(e instanceof UploadHttpError)||(!e.hasDetail&&[0,502,503,504].includes(e.status)));
+    if(!recover)throw e;
+    setUploadStatus(old=>old?{...old,reconnecting:true}:old);beginPolling();
+   }
+   if(!receipt||("accepted" in receipt&&receipt.accepted)){sent=true;beginPolling();movie=await waitForResult()}
+   else movie=receipt as Movie;
+   setUploadStatus(old=>old?{...old,sent:true,complete:true,reconnecting:false}:old);setMovies(old=>[movie,...old.filter(m=>m.id!==movie.id)]);
    api<{movie_count:number;total_bytes:number}>("/api/admin/storage",token).then(setStorage).catch(()=>{});
-  }catch(e){setUploadStatus(old=>old?{...old,error:e instanceof Error?e.message:"Upload failed. Try again."}:old)}
+  }catch(e){setUploadStatus(old=>old?{...old,reconnecting:false,error:e instanceof Error?e.message:"Upload failed. Try again."}:old)}
   finally{stopped=true;controller.abort();clearTimeout(timer);uploadActive.current=false;setUploading(false);setBusy(false)}
  }
  async function signOut(){if(uploadActive.current)return;setMenuOpen(false);setModal(null);setRoom(null);setUser(null);await supabase?.auth.signOut();setTab("home")}

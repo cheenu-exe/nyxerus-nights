@@ -128,7 +128,7 @@ def test_admin_upload_progress(monkeypatch):
         result=client.post("/api/movies/upload",headers=host,files={"file":("test.mp4",content,"video/mp4")},data={"title":"Test upload","rights_confirmed":"true","upload_id":upload_id})
         assert result.status_code==201,result.text
         assert result.json()["file_size"]==len(content)
-        assert client.get(route,headers=host).json()=={"stage":"complete","loaded":len(content),"total":len(content)}
+        assert client.get(route,headers=host).json()=={"stage":"complete","loaded":len(content),"total":len(content),"movie":result.json()}
         assert client.get(route,headers=viewer).status_code==403
         assert client.post("/api/movies/upload",headers=host,files={"file":("test.mp4",content,"video/mp4")},data={"title":"Duplicate","rights_confirmed":"true","upload_id":upload_id}).status_code==409
         bad_id=str(uuid4())
@@ -193,3 +193,85 @@ def test_lounge_and_theater_modes(monkeypatch):
                     assert ws.receive_json()["emoji"]=="✨"
                 h.send_json({"type":"CLOSE"})
                 for ws in (h,v): assert ws.receive_json()["type"]=="CLOSED"
+
+
+def test_background_upload_and_actionable_r2_failure(monkeypatch):
+    from uuid import uuid4
+    from types import SimpleNamespace
+    from botocore.exceptions import ClientError
+    from boto3.exceptions import S3UploadFailedError
+    from app import media
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(security, "verify_token", lambda token: {
+        "id": token, "email": token+"@example.test", "email_confirmed_at": "2026-01-01T00:00:00Z"})
+    probe = b'{"streams":[{"codec_type":"video","codec_name":"h264","width":640,"height":480}],"format":{"duration":"10","bit_rate":"N/A"}}'
+    monkeypatch.setattr(media.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout=probe))
+    host = {"Authorization":"Bearer host", "Origin":"http://localhost:3000"}
+    viewer = {"Authorization":"Bearer viewer"}
+    paths = []
+
+    class FakeStorage:
+        def __init__(self, fail=False):
+            self.fail = fail
+        def upload_file(self, path, bucket, key, ExtraArgs, Callback):
+            paths.append(Path(path))
+            assert Path(path).read_bytes() == b"test video"
+            if self.fail:
+                try:
+                    raise ClientError({"Error":{"Code":"AccessDenied","Message":"sensitive provider error"}}, "PutObject")
+                except ClientError as exc:
+                    raise S3UploadFailedError("storage failed") from exc
+            Callback(len(b"test video"))
+
+    with TestClient(main.app) as client:
+        for fail in (False, True):
+            monkeypatch.setattr(media, "client", lambda: FakeStorage(fail))
+            upload_id = str(uuid4())
+            data = {"title":"Async test "+upload_id,"rights_confirmed":"true","upload_id":upload_id,"background":"true"}
+            files = {"file":("sample.mp4",b"test video","video/mp4")}
+            accepted = client.post("/api/movies/upload", headers=host, data=data, files=files)
+            assert accepted.status_code == 202, accepted.text
+            assert accepted.json() == {"accepted":True,"upload_id":upload_id}
+            assert accepted.headers["access-control-allow-origin"] == host["Origin"]
+            progress = client.get("/api/movies/uploads/"+upload_id, headers=host).json()
+            assert client.get("/api/movies/uploads/"+upload_id, headers=viewer).status_code == 403
+            library = client.get("/api/movies",headers=host).json()
+            if fail:
+                assert progress["stage"] == "failed"
+                assert "Object Read & Write" in progress["error"]
+                assert "sensitive provider error" not in progress["error"]
+                assert not any(m["title"] == data["title"] for m in library)
+            else:
+                assert progress["stage"] == "complete"
+                assert progress["movie"]["bitrate"] == 8
+                assert progress["movie"] in library
+            assert not paths[-1].exists()
+            assert client.post("/api/movies/upload",headers=host,data=data,files=files).status_code == 409
+
+        # The synchronous compatibility path also returns a CORS-visible error.
+        data = {"title":"Sync failure","rights_confirmed":"true","upload_id":str(uuid4())}
+        failure = client.post("/api/movies/upload",headers=host,data=data,files=files)
+        assert failure.status_code == 502, failure.text
+        assert failure.headers["access-control-allow-origin"] == host["Origin"]
+        assert "Object Read & Write" in failure.json()["detail"]
+        assert not paths[-1].exists()
+
+
+def test_storage_configuration_and_compatibility(monkeypatch):
+    from types import SimpleNamespace
+    from app import media
+    cfg = SimpleNamespace(r2_account_id="acct",r2_bucket="private",r2_access_key_id="sample",r2_secret_access_key="sample")
+    monkeypatch.setattr(media, "settings", lambda: cfg)
+    captured = {}
+    monkeypatch.setattr(media.boto3, "client", lambda *args, **kwargs: captured.update(kwargs))
+    media.client()
+    assert captured["config"].request_checksum_calculation == "when_required"
+    assert captured["config"].response_checksum_validation == "when_required"
+    assert captured["config"].s3["addressing_style"] == "path"
+    cfg.r2_bucket = ""
+    from fastapi import HTTPException
+    import pytest
+    with pytest.raises(HTTPException) as err:
+        media.client()
+    assert err.value.status_code == 503
+    assert "R2_BUCKET" in err.value.detail

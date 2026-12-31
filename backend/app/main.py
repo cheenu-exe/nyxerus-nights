@@ -2,13 +2,15 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import logging
 import secrets
 import time
 import threading
 from collections import defaultdict
 from datetime import timedelta
 from uuid import UUID
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, BackgroundTasks, Depends, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import select, delete, text
@@ -16,9 +18,11 @@ from sqlalchemy.orm import Session as DBSession
 from .config import settings
 from .db import db, Session, User, Movie, Room, Participant, RoomInvite, State, Message, now
 from .security import current_user, require_admin, verify_token, upsert_user, hash_password, check_password, is_admin
-from .media import upload, public_movie, signed_url, client
+from .media import stage_file, save_staged, StagedUpload, public_movie, signed_url, client
 from .sync import transition, snapshot
 from . import upload_progress
+
+log = logging.getLogger(__name__)
 
 app = FastAPI(title="Nyxerus Nights")
 app.add_middleware(CORSMiddleware,allow_origins=[settings().frontend_origin],allow_methods=["GET","POST","DELETE","PATCH"],allow_headers=["Authorization","Content-Type"])
@@ -149,29 +153,82 @@ def movie_upload_progress(upload_id:UUID,user:User=Depends(require_admin)):
         raise HTTPException(404,"Upload not started or no longer available")
     return progress
 
-@app.post("/api/movies/upload",status_code=201)
-def upload_movie(file:UploadFile=File(...),title:str=Form(...,min_length=1,max_length=200),description:str=Form("",max_length=2000),rights_confirmed:bool=Form(False),upload_id:UUID|None=Form(None),user:User=Depends(require_admin),s:DBSession=Depends(db)):
-    if not rights_confirmed: raise HTTPException(400,"Confirm authorization to share this media")
-    key=str(upload_id) if upload_id else None
-    if key and not upload_progress.start(user.id,key):
-        raise HTTPException(409,"Upload ID already in use")
-    def update(name,total=None):
-        if key: upload_progress.stage(user.id,key,name,total)
+def process_upload(staged: StagedUpload, title: str, description: str, owner: str, key: str | None):
+    """Own the staged file and database session independently of the HTTP request."""
+    def update(name, total=None, **kwargs):
+        if key:
+            upload_progress.stage(owner, key, name, total, **kwargs)
     def bytes_sent(amount):
-        if key: upload_progress.advance(user.id,key,amount)
+        if key:
+            upload_progress.advance(owner, key, amount)
     try:
-        m=upload(file,title,description,on_saving=lambda size:update("saving",size),on_bytes=bytes_sent)
+        m = save_staged(staged, title, description, on_saving=lambda size: update("saving", size), on_bytes=bytes_sent)
         update("finalizing")
-        s.add(m)
-        try: s.commit()
-        except Exception:
-            client().delete_object(Bucket=settings().r2_bucket,Key=m.object_key)
-            raise
-        update("complete")
-        return public_movie(m)
-    except Exception:
-        update("failed")
+        with Session() as s:
+            s.add(m)
+            try:
+                s.commit()
+            except Exception as exc:
+                s.rollback()
+                log.error("Upload %s database save failed: %s", key, type(exc).__name__)
+                try:
+                    client().delete_object(Bucket=settings().r2_bucket.strip(), Key=m.object_key)
+                except Exception as cleanup:
+                    log.warning("Upload %s R2 cleanup failed: %s", key, type(cleanup).__name__)
+                raise HTTPException(503, "The video was transferred to storage, but its movie record could not be saved. Check the database connection.") from exc
+            result = public_movie(m)
+        update("complete", movie=result)
+        return result
+    except HTTPException as exc:
+        update("failed", error=exc.detail)
         raise
+    except Exception as exc:
+        log.error("Upload %s processing failed: %s", key, type(exc).__name__)
+        detail = "The server could not finish processing this upload. Check the Render logs."
+        update("failed", error=detail)
+        raise HTTPException(500, detail) from exc
+    finally:
+        staged.cleanup()
+
+
+def background_upload(staged: StagedUpload, title: str, description: str, owner: str, key: str):
+    try:
+        process_upload(staged, title, description, owner, key)
+    except HTTPException:
+        # The response has already been sent; progress carries the safe error detail.
+        pass
+
+
+@app.post("/api/movies/upload", status_code=201)
+def upload_movie(tasks: BackgroundTasks, file: UploadFile = File(...), title: str = Form(..., min_length=1, max_length=200),
+                 description: str = Form("", max_length=2000), rights_confirmed: bool = Form(False),
+                 upload_id: UUID | None = Form(None), background: bool = Form(False), user: User = Depends(require_admin)):
+    if not rights_confirmed:
+        raise HTTPException(400, "Confirm authorization to share this media")
+    key = str(upload_id) if upload_id else None
+    if background and not key:
+        raise HTTPException(400, "Upload ID is required for background processing")
+    owner = user.id
+    if key and not upload_progress.start(owner, key):
+        raise HTTPException(409, "Upload ID already in use")
+    try:
+        staged = stage_file(file)
+    except HTTPException as exc:
+        if key:
+            upload_progress.stage(owner, key, "failed", error=exc.detail)
+        raise
+    except Exception as exc:
+        log.error("Upload %s staging failed: %s", key, type(exc).__name__)
+        detail = "The server could not receive the video. Check the Render logs."
+        if key:
+            upload_progress.stage(owner, key, "failed", error=detail)
+        raise HTTPException(500, detail) from exc
+    if background:
+        # Copy the request's temporary file before acknowledging; FastAPI may close it
+        # as soon as the request finishes. The task owns the independent local copy.
+        tasks.add_task(background_upload, staged, title, description, owner, key)
+        return JSONResponse(status_code=202, content={"accepted": True, "upload_id": key})
+    return process_upload(staged, title, description, owner, key)
 
 @app.delete("/api/movies/{movie_id}")
 def delete_movie(movie_id:str,user:User=Depends(require_admin),s:DBSession=Depends(db)):

@@ -27,3 +27,11 @@ STUN-only works on some networks. For restrictive NATs configure a coturn REST-a
 
 ## Midnight Lounge update
 Deploy the latest Render backend first (it applies migration 0003_room_modes automatically), then redeploy Vercel. The migration adds optional room names and allows movie-free rooms without changing existing room records. Test a lounge with two invited users, switch to a selected authorized movie and back to lounge, and verify that ordinary viewers cannot switch modes. Chat and voice use the existing membership-authorized connections. The new voice presence and reactions are ephemeral.
+
+## Upload troubleshooting
+
+Uploads are acknowledged with HTTP 202 after the server stages the incoming file. Video inspection, transfer to R2, and database recording run in a background task in the same Render worker. The frontend polls a private, administrator-only progress endpoint and can recover the outcome if the upload response is lost. A successful first progress bar only indicates that the browser sent the request body; it does not yet mean the movie is available.
+
+If storage rejects a file, the new progress panel shows the safe cause and which configuration to check. In Render's Environment section, verify these four values against the Cloudflare R2 dashboard: `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`. Use an R2 S3 API credential with Object Read & Write access to the selected private bucket, not a general Cloudflare API token. The backend uses R2-compatible signing and only required S3 checksums. Never share access keys or secret values in a screenshot or chat.
+
+If the upload is not confirmed, check the collection and Render service logs before retrying; look for the upload ID or the sanitized R2 error code. The task and its progress are local to the single Render instance, so a restart can interrupt processing. The request body must still fit hosting limits and temporary disk space; very large videos may require a future direct multipart upload architecture. Deploy the backend first, then Vercel.

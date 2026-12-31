@@ -21,12 +21,16 @@ def start(owner, upload_id):
         _uploads[key] = {"stage": "checking", "loaded": 0, "total": 0, "updated_at": monotonic()}
         return True
 
-def stage(owner, upload_id, name, total=None):
+def stage(owner, upload_id, name, total=None, *, error=None, movie=None):
     with _lock:
         record = _uploads.get((owner, upload_id))
         if record is not None:
             record["stage"] = name
             record["updated_at"] = monotonic()
+            if error is not None:
+                record["error"] = error
+            if movie is not None:
+                record["movie"] = movie
             if total is not None:
                 record["total"] = total
                 record["loaded"] = 0
@@ -45,4 +49,4 @@ def read(owner, upload_id):
         record = _uploads.get((owner, upload_id))
         if record is None:
             return None
-        return {name: record[name] for name in ("stage", "loaded", "total")}
+        return {name: record[name] for name in ("stage", "loaded", "total", "error", "movie") if name in record}
