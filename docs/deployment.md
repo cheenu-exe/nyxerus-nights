@@ -16,9 +16,9 @@ Import the repository, select frontend as the root, Next.js preset, set the thre
 STUN-only works on some networks. For restrictive NATs configure a coturn REST-auth shared secret, TURN_URL and TURN_SHARED_SECRET on the backend. Never place the secret on the frontend. The backend issues temporary room-authorized TURN credentials. Configure TLS and allowed network ports on the TURN provider.
 
 ## Acceptance checklist (run manually with actual configured services)
-- Sign up, confirm email, sign in and sign out. Verify that only the configured administrator sees the movie library, upload, room creation and invite controls.
-- Generate an email-bound link for each viewer. Check that another account cannot use a forwarded link, that ordinary accounts cannot create rooms or invites, and that leaving as host closes the room instead of transferring control.
-- The upgrade closes previously open rooms because their memberships were created under the old code-only policy; room and chat records are retained. The administrator can create new rooms and invite viewers individually.
+- Sign up, confirm email, sign in and sign out. Verify that only the configured administrator sees the movie library, upload, room creation and host room-code controls.
+- Copy the room code from the host header, then enter it from two other verified accounts. Check that wrong codes fail, an unverified account cannot join, ordinary accounts cannot create rooms, removed viewers cannot rejoin, and host leave closes the room.
+- The latest code-entry migration rotates previously password-protected open room codes, preserving their members, chat and playback. Unprotected room codes remain unchanged.
 - Upload a rights-cleared MP4 (H.264/AAC), check stored SHA-256, file size, metadata and seek requests returning 206.
 - Join with three independent browser sessions; compare playback timestamps during play, pause, seek and reconnect.
 - Check expired media URL recovery and rejection of room authorization for nonmembers.
@@ -26,7 +26,7 @@ STUN-only works on some networks. For restrictive NATs configure a coturn REST-a
 - Test rejection of invalid state revisions, viewer control attempts and expired room codes.
 
 ## Midnight Lounge update
-Deploy the latest Render backend first (it applies migration 0003_room_modes automatically), then redeploy Vercel. The migration adds optional room names and allows movie-free rooms without changing existing room records. Test a lounge with two invited users, switch to a selected authorized movie and back to lounge, and verify that ordinary viewers cannot switch modes. Chat and voice use the existing membership-authorized connections. The new voice presence and reactions are ephemeral.
+Deploy the latest Render backend first (it applies migration 0003_room_modes automatically), then redeploy Vercel. The migration adds optional room names and allows movie-free rooms without changing existing room records. Test a lounge with two joined users, switch to a selected authorized movie and back to lounge, and verify that ordinary viewers cannot switch modes. Chat and voice use the existing membership-authorized connections. The new voice presence and reactions are ephemeral.
 
 ## Upload troubleshooting
 
@@ -35,3 +35,6 @@ Uploads are acknowledged with HTTP 202 after the server stages the incoming file
 If storage rejects a file, the new progress panel shows the safe cause and which configuration to check. In Render's Environment section, verify these four values against the Cloudflare R2 dashboard: `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`. Use an R2 S3 API credential with Object Read & Write access to the selected private bucket, not a general Cloudflare API token. The backend uses R2-compatible signing and only required S3 checksums. Never share access keys or secret values in a screenshot or chat.
 
 If the upload is not confirmed, check the collection and Render service logs before retrying; look for the upload ID or the sanitized R2 error code. The task and its progress are local to the single Render instance, so a restart can interrupt processing. The request body must still fit hosting limits and temporary disk space; very large videos may require a future direct multipart upload architecture. Deploy the backend first, then Vercel.
+
+## Room-code entry update
+Deploy Render first (migration 0004_code_entry rotates any previously password-protected open room codes), then Vercel. The host sees the code at the top of the room and on their room cards. The new join endpoint requires an authenticated verified account and only the code; invitation links and room passwords are no longer used. A code is a shared access credential, not proof of individual invitation. Share it privately. Room membership, host-only actions, rate limits, 8-member capacity and room expiration still apply. A host removal prevents the removed account from rejoining that room. Refreshing a room in the same browser tab restores its membership and connection.

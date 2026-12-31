@@ -7,4 +7,4 @@ Prefer source MP4 H.264/AAC for broad browser compatibility; WebM, MOV and MKV s
 
 
 ## Upload progress
-The admin upload dialog reports real HTTP request bytes sent to the backend and then shows a separate private-storage transfer percentage using the S3 upload callback. Video inspection and database finalization are shown as status messages rather than estimated percentages. Completion requires the upload endpoint to return success. Progress records are per administrator and upload ID, retained briefly in memory on the single backend worker; they do not survive a server restart.
+The admin upload dialog reports real HTTP request bytes sent to the backend and then shows a separate private-storage transfer percentage using the S3 upload callback. Video inspection and database finalization are shown as status messages rather than estimated percentages. Completion requires the background upload status to report successful storage and database finalization. Progress records are per administrator and upload ID, retained briefly in memory on the single backend worker; they do not survive a server restart.

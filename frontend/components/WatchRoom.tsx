@@ -1,7 +1,7 @@
 "use client";
 
 import {useEffect,useRef,useState,useCallback} from "react";
-import {Orbit,ArrowLeft,Users,MessageCircle,Mic,MicOff,Headphones,Play,Pause,Maximize,Volume2,VolumeX,Settings2,Send,Wifi,Film,Copy,Link2,PanelRightClose,PanelRightOpen,ChevronDown,X,Sparkles,LoaderCircle,LogOut} from "lucide-react";
+import {Orbit,ArrowLeft,Users,MessageCircle,Mic,MicOff,Headphones,Play,Pause,Maximize,Volume2,VolumeX,Settings2,Send,Wifi,Film,Copy,PanelRightClose,PanelRightOpen,ChevronDown,X,Sparkles,LoaderCircle,LogOut} from "lucide-react";
 import {api,socketUrl} from "../lib/api";
 import {Room,User,Movie,Playback,Message,formatTime} from "../lib/types";
 
@@ -9,17 +9,17 @@ type Signal={description?:RTCSessionDescriptionInit;candidate?:RTCIceCandidateIn
 type Reaction={id:number;emoji:string;username:string};
 const EMOJIS=["❤️","😂","🔥","👏","😮","✨"];
 
-export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Room;token:string;user:User;movies:Movie[];onExit:()=>void}){
+export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Room;token:string;user:User;movies:Movie[];onExit:(reason?:string)=>void}){
  const [room,setRoom]=useState(initial),[state,setState]=useState(initial.state),[status,setStatus]=useState("Connecting");
  const [source,setSource]=useState<{id:string;url:string}|null>(null),[error,setError]=useState(""),[notice,setNotice]=useState(""),[time,setTime]=useState(0),[seek,setSeek]=useState<number|null>(null);
  const [chat,setChat]=useState(""),[volume,setVolume]=useState(1),[voice,setVoice]=useState(false),[muted,setMuted]=useState(false),[voiceBusy,setVoiceBusy]=useState(false),[speaking,setSpeaking]=useState<Set<string>>(new Set());
- const [sideOpen,setSideOpen]=useState(true),[sideTab,setSideTab]=useState<"chat"|"crew">("chat"),[settingsOpen,setSettingsOpen]=useState(false),[inviteOpen,setInviteOpen]=useState(false);
- const [inviteEmail,setInviteEmail]=useState(""),[inviteLink,setInviteLink]=useState(""),[inviting,setInviting]=useState(false),[modeMovie,setModeMovie]=useState(initial.movie?.id||"");
+ const [sideOpen,setSideOpen]=useState(true),[sideTab,setSideTab]=useState<"chat"|"crew">("chat"),[settingsOpen,setSettingsOpen]=useState(false);
+ const [modeMovie,setModeMovie]=useState(initial.movie?.id||""),[codeCopied,setCodeCopied]=useState(false),[reconnectKey,setReconnectKey]=useState(0),[leaving,setLeaving]=useState(false);
  const [reactions,setReactions]=useState<Reaction[]>([]),[playbackBlocked,setPlaybackBlocked]=useState(false);
  const video=useRef<HTMLVideoElement>(null),stage=useRef<HTMLDivElement>(null),socket=useRef<WebSocket|null>(null),current=useRef<Playback|null>(initial.state),clock=useRef(0),roomRef=useRef(initial);
  const stream=useRef<MediaStream|null>(null),peers=useRef(new Map<string,RTCPeerConnection>()),audio=useRef(new Map<string,HTMLAudioElement>()),pending=useRef(new Map<string,RTCIceCandidateInit[]>());
  const audioContext=useRef<AudioContext|null>(null),analysers=useRef(new Map<string,{source:MediaStreamAudioSourceNode;analyser:AnalyserNode;samples:Uint8Array<ArrayBuffer>}>());
- const voiceEpoch=useRef(0);
+ const voiceEpoch=useRef(0),makingOffers=useRef(new Set<string>()),connectedRef=useRef(false),codeField=useRef<HTMLInputElement>(null);
  const manualExit=useRef(false),pings=useRef(new Map<string,number>()),messageEnd=useRef<HTMLDivElement>(null),exitRef=useRef(onExit),reactionId=useRef(0);
  const iceConfig=useRef<RTCIceServer[]>([{urls:"stun:stun.l.google.com:19302"}]);
  const host=user.admin&&room.host_id===user.id,movie=room.movie,movieId=movie?.id||"",connected=status==="Connected";
@@ -37,7 +37,7 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
   const ctx=audioContext.current;if(!ctx)return;removeAnalyser(id);
   try{const source=ctx.createMediaStreamSource(media),analyser=ctx.createAnalyser();analyser.fftSize=256;source.connect(analyser);analysers.current.set(id,{source,analyser,samples:new Uint8Array(analyser.fftSize)})}catch{}
  }
- function clearPeer(id:string){peers.current.get(id)?.close();peers.current.delete(id);audio.current.get(id)?.remove();audio.current.delete(id);pending.current.delete(id);removeAnalyser(id)}
+ function clearPeer(id:string){makingOffers.current.delete(id);peers.current.get(id)?.close();peers.current.delete(id);audio.current.get(id)?.remove();audio.current.delete(id);pending.current.delete(id);removeAnalyser(id)}
  function stopVoice(){voiceEpoch.current++;emit({type:"VOICE",enabled:false});for(const id of [...peers.current.keys()]){emit({type:"SIGNAL",to:id,data:{leave:true}});clearPeer(id)}stream.current?.getTracks().forEach(t=>t.stop());stream.current=null;removeAnalyser(user.id);setVoice(false);setMuted(false);setSpeaking(new Set());if(audioContext.current){void audioContext.current.close().catch(()=>{});audioContext.current=null}}
  function peer(id:string){
   const existing=peers.current.get(id);if(existing)return existing;
@@ -50,7 +50,7 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
  async function handleSignal(id:string,data:Signal){
   if(data.leave){clearPeer(id);return}if(!stream.current)return;
   try{const pc=peer(id);
-   if(data.ready){if(user.id<id&&pc.signalingState==="stable"&&!pc.localDescription){const offer=await pc.createOffer();await pc.setLocalDescription(offer);emit({type:"SIGNAL",to:id,data:{description:pc.localDescription}})}else if(user.id>id&&!pc.localDescription)emit({type:"SIGNAL",to:id,data:{ready:true}})}
+   if(data.ready){if(user.id<id&&pc.signalingState==="stable"&&!pc.localDescription&&!makingOffers.current.has(id)){makingOffers.current.add(id);try{const offer=await pc.createOffer();await pc.setLocalDescription(offer);emit({type:"SIGNAL",to:id,data:{description:pc.localDescription}})}finally{makingOffers.current.delete(id)}}else if(user.id>id&&!pc.localDescription)emit({type:"SIGNAL",to:id,data:{ready:true}})}
    if(data.description){await pc.setRemoteDescription(data.description);for(const c of pending.current.get(id)||[])await pc.addIceCandidate(c);pending.current.delete(id);if(data.description.type==="offer"){await pc.setLocalDescription(await pc.createAnswer());emit({type:"SIGNAL",to:id,data:{description:pc.localDescription}})}}
    if(data.candidate){if(pc.remoteDescription)await pc.addIceCandidate(data.candidate);else pending.current.set(id,[...(pending.current.get(id)||[]),data.candidate])}
   }catch{setNotice("A voice peer could not connect. Check your connection.")}
@@ -61,7 +61,7 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
    if(typeof AudioContext!=="undefined"){audioContext.current=new AudioContext();void audioContext.current.resume().catch(()=>{})}
    const config=await api<{iceServers:RTCIceServer[]}>("/api/rooms/"+initial.code+"/voice-config",token);
    if(attempt!==voiceEpoch.current)return;iceConfig.current=config.iceServers;const captured=await navigator.mediaDevices.getUserMedia({audio:true});if(attempt!==voiceEpoch.current){captured.getTracks().forEach(track=>track.stop());return}stream.current=captured;analyse(user.id,captured);
-   setVoice(true);setNotice("");emit({type:"VOICE",enabled:true});for(const p of roomRef.current.participants.filter(p=>p.online&&p.id!==user.id))emit({type:"SIGNAL",to:p.id,data:{ready:true}})
+   setVoice(true);setNotice("");emit({type:"VOICE",enabled:true});for(const p of roomRef.current.participants.filter(p=>p.online&&p.voice&&p.id!==user.id))emit({type:"SIGNAL",to:p.id,data:{ready:true}})
   }catch{if(attempt===voiceEpoch.current){stopVoice();setError("Microphone unavailable or permission denied.")}}finally{setVoiceBusy(false)}
  }
  useEffect(()=>{if(!voice)return;const interval=setInterval(()=>{
@@ -71,31 +71,48 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
  },180);return()=>clearInterval(interval)},[voice]);
 
  useEffect(()=>{
-  let stopped=false,attempt=0,timer:ReturnType<typeof setTimeout>,ping:ReturnType<typeof setInterval>;manualExit.current=false;
+  let stopped=false,attempt=0,timer:ReturnType<typeof setTimeout>|undefined,ping:ReturnType<typeof setInterval>|undefined,handshake:ReturnType<typeof setTimeout>|undefined;
+  manualExit.current=false;connectedRef.current=false;
   function connect(){
-   if(stopped)return;setStatus("Connecting");const ws=new WebSocket(socketUrl(initial.code));socket.current=ws;
-   ws.onopen=()=>{ws.send(JSON.stringify({token}));setStatus("Authenticating")};
+   if(stopped)return;setStatus(attempt?"Reconnecting":"Connecting");const ws=new WebSocket(socketUrl(initial.code));socket.current=ws;
+   let roomReady=false,serverError="";
+   // Avoid getting stuck indefinitely on a failed handshake.
+   handshake=setTimeout(()=>{if(!roomReady&&ws.readyState!==WebSocket.CLOSED){setError("The room connection is taking longer than expected. Retrying…");ws.close()}},15000);
+   ws.onopen=()=>{if(stopped)return;ws.send(JSON.stringify({token}));setStatus("Authenticating")};
    ws.onmessage=e=>{
+    if(stopped||socket.current!==ws)return;
     let data:any;try{data=JSON.parse(e.data)}catch{return}
     if(data.type==="ROOM"){
-     attempt=0;setStatus("Connected");const next:Room=data.room;const changed=next.movie?.id!==roomRef.current.movie?.id;
+     const first=!roomReady;roomReady=true;clearTimeout(handshake);attempt=0;connectedRef.current=true;setStatus("Connected");
+     if(first)setError("");
+     const next:Room=data.room;const changed=next.movie?.id!==roomRef.current.movie?.id;
      roomRef.current=next;setRoom(next);sync(next.state,changed);
      if(changed){setTime(0);setSeek(null);setSource(null);setModeMovie(next.movie?.id||"");setPlaybackBlocked(false);setError("")}
-     if(stream.current){if(!next.participants.find(p=>p.id===user.id)?.voice)emit({type:"VOICE",enabled:true});for(const p of next.participants.filter(p=>p.online&&p.id!==user.id&&!peers.current.has(p.id)))emit({type:"SIGNAL",to:p.id,data:{ready:true}})}
-     for(const id of peers.current.keys())if(!next.participants.some(p=>p.id===id&&p.online))clearPeer(id)
+     if(stream.current){
+      if(!next.participants.find(p=>p.id===user.id)?.voice)emit({type:"VOICE",enabled:true});
+      for(const p of next.participants.filter(p=>p.online&&p.voice&&p.id!==user.id&&!peers.current.has(p.id)))emit({type:"SIGNAL",to:p.id,data:{ready:true}})
+     }
+     for(const id of peers.current.keys())if(!next.participants.some(p=>p.id===id&&p.online&&p.voice))clearPeer(id)
     }else if(data.type==="SYNC")sync(data.state);
     else if(data.type==="PONG"){const sent=pings.current.get(data.nonce);if(sent!==undefined){clock.current=data.timestamp-(sent+Date.now()/1000)/2;pings.current.delete(data.nonce)}sync(data.state)}
-    else if(data.type==="CHAT"){const m:Message=data.message;setRoom(r=>({...r,messages:[...r.messages,m].slice(-100)}))}
+    else if(data.type==="CHAT"){const m:Message=data.message;setRoom(r=>({...r,messages:r.messages.some(item=>item.id===m.id)?r.messages:[...r.messages,m].slice(-100)}))}
     else if(data.type==="REACTION"){const id=++reactionId.current;setReactions(r=>[...r.slice(-4),{id,emoji:data.emoji,username:data.username}]);setTimeout(()=>setReactions(r=>r.filter(item=>item.id!==id)),2800)}
     else if(data.type==="SIGNAL")void handleSignal(data.from,data.data);
-    else if(data.type==="ERROR")setError(data.message);
-    else if(data.type==="CLOSED"){manualExit.current=true;exitRef.current()}
+    else if(data.type==="ERROR"){serverError=data.message;setError(data.message)}
+    else if(data.type==="CLOSED"||data.type==="REMOVED"){manualExit.current=true;connectedRef.current=false;stopVoice();exitRef.current(data.type==="REMOVED"?"The host removed you from this room.":undefined)}
    };
-   ping=setInterval(()=>{const nonce=String(Date.now());pings.current.set(nonce,Date.now()/1000);emit({type:"PING",nonce,position:video.current?.currentTime})},2500);
-   ws.onclose=e=>{clearInterval(ping);pings.current.clear();if(stopped||manualExit.current)return;if(e.code===1008){setStatus("Access denied");setError("Room session expired or access was removed.");setSource(null);stopVoice();return}setStatus("Reconnecting");timer=setTimeout(connect,Math.min(15000,500*2**attempt++))};ws.onerror=()=>setStatus("Connection interrupted")
+   ping=setInterval(()=>{if(!roomReady||ws.readyState!==WebSocket.OPEN)return;const nonce=String(Date.now());pings.current.set(nonce,Date.now()/1000);if(pings.current.size>6)pings.current.delete(pings.current.keys().next().value!);emit({type:"PING",nonce,position:video.current?.currentTime})},2500);
+   ws.onclose=e=>{
+    clearTimeout(handshake);clearInterval(ping);pings.current.clear();if(stopped||socket.current!==ws||manualExit.current)return;
+    connectedRef.current=false;stopVoice();
+    if(e.code===1008){setStatus("Access denied");setError(serverError||"Room expired or access was removed. Verify the code with your host.");setSource(null);return}
+    if(e.code===4001){setStatus("Another tab connected");setError("This room is open in another tab. Close the other tab or reconnect here.");setSource(null);return}
+    setStatus("Reconnecting");if(attempt>=2)setError("Unable to maintain a room connection. Check the backend service and frontend origin configuration.");timer=setTimeout(connect,Math.min(15000,500*2**attempt++))
+   };
+   ws.onerror=()=>{if(!stopped)setStatus("Connection interrupted")}
   }
-  connect();return()=>{stopped=true;clearTimeout(timer);clearInterval(ping);socket.current?.close();stopVoice()};
- },[initial.code,token,emit,sync]);
+  connect();return()=>{stopped=true;connectedRef.current=false;clearTimeout(timer);clearTimeout(handshake);clearInterval(ping);const ws=socket.current;socket.current=null;ws?.close();stopVoice()};
+ },[initial.code,token,emit,sync,reconnectKey]);
 
  const refresh=useCallback(async(signal?:AbortSignal)=>{
   if(!movieId)return 0;
@@ -103,12 +120,13 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
   if(!signal?.aborted&&roomRef.current.movie?.id===movieId){setSource({id:movieId,url:data.url});setError("")}
   return data.expires_in
  },[token,initial.code,movieId]);
- useEffect(()=>{if(!movieId)return;let timer:ReturnType<typeof setTimeout>;const controller=new AbortController();
+ useEffect(()=>{if(!movieId||!connected)return;let timer:ReturnType<typeof setTimeout>;const controller=new AbortController();
   async function load(){try{const expiry=await refresh(controller.signal);if(!controller.signal.aborted)timer=setTimeout(load,Math.max(60,expiry-60)*1000)}catch(e){if(!controller.signal.aborted)setError(e instanceof Error?e.message:"Media unavailable")}}
   void load();return()=>{controller.abort();clearTimeout(timer)}
- },[movieId,refresh]);
+ },[movieId,refresh,connected]);
  useEffect(()=>{
   const id=setInterval(()=>{const el=video.current,s=current.current,m=roomRef.current.movie;if(!el||el.readyState<2||!s||!m)return;
+   if(!connectedRef.current){if(!el.paused)el.pause();return}
    const expected=Math.min(el.duration||m.duration,Math.max(0,s.position+(s.status==="playing"?Math.max(0,Date.now()/1000+clock.current-s.timestamp)*s.rate:0)));
    const diff=expected-el.currentTime;
    if(Math.abs(diff)>.9||s.status==="paused"&&Math.abs(diff)>.1){el.currentTime=expected;el.playbackRate=1}
@@ -121,15 +139,29 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
  useEffect(()=>{if(sideOpen&&sideTab==="chat")messageEnd.current?.scrollIntoView({block:"nearest",behavior:"smooth"})},[room.messages.length,sideOpen,sideTab]);
  useEffect(()=>{if(video.current)video.current.volume=volume},[volume,movieId,source]);
  function command(type:string,position?:number){if(host&&connected&&current.current)emit({type,position,revision:current.current.revision})}
- function leave(){if(host&&!window.confirm("Close this room for everyone?"))return;manualExit.current=true;emit({type:"LEAVE"});stopVoice();exitRef.current()}
- function inviteViewer(){setInviteOpen(true);setInviteLink("");setInviteEmail("")}
+ async function leave(){
+  if(leaving)return;
+  if(host){
+   if(!window.confirm("Close this room for everyone?"))return;
+   setLeaving(true);
+   try{await api("/api/rooms/"+room.code+"/close",token,{method:"POST"})}
+   catch(e){setError(e instanceof Error?e.message:"Could not close the room. Try again.");setLeaving(false);return}
+  }else emit({type:"LEAVE"});
+  if(!manualExit.current){manualExit.current=true;stopVoice();exitRef.current()}
+ }
+ async function copyRoomCode(){
+  try{await navigator.clipboard.writeText(room.code);setCodeCopied(true);setTimeout(()=>setCodeCopied(false),2000)}
+  catch{codeField.current?.focus();codeField.current?.select();setNotice("Select and copy the room code.")}
+ }
  async function fullscreen(){try{if(document.fullscreenElement)await document.exitFullscreen();else await stage.current?.requestFullscreen()}catch{setNotice("Fullscreen isn't available on this device.")}}
 
  return <div className="watch-shell">
-  <header className="watch-header"><div className="room-header-title"><button className="icon-btn" title="Leave room" aria-label="Leave room" onClick={leave}><ArrowLeft size={21}/></button><span className="brand-icon"><Orbit size={24}/></span><div><strong>{room.name||movie?.title||"Lounge"}</strong><small>{movie?"Theater":"Lounge"} · {online.length} online</small></div></div>
-   <div className="room-header-actions"><span className={"connection "+(connected?"connected":"")}><span className="connection-dot"/>{status}</span>{host&&<button className="button subtle invite-button" onClick={inviteViewer}><Link2 size={17}/> <span>Invite</span></button>}{host&&<button className="icon-btn" aria-label="Room settings" onClick={()=>setSettingsOpen(true)}><Settings2 size={20}/></button>}<button className="icon-btn" aria-label={sideOpen?"Hide room sidebar":"Show room sidebar"} onClick={()=>setSideOpen(v=>!v)}>{sideOpen?<PanelRightClose size={20}/>:<PanelRightOpen size={20}/>}</button></div>
+  <header className="watch-header"><div className="room-header-title"><button className="icon-btn" title="Leave room" aria-label="Leave room" disabled={leaving} onClick={leave}><ArrowLeft size={21}/></button><span className="brand-icon"><Orbit size={24}/></span><div><strong>{room.name||movie?.title||"Lounge"}</strong><small>{movie?"Theater":"Lounge"} · {online.length} online</small></div></div>
+   <div className="room-header-actions"><span className={"connection "+(connected?"connected":"")}><span className="connection-dot"/>{status}</span>{host&&<button className="icon-btn" aria-label="Room settings" onClick={()=>{setModeMovie(movieId);setSettingsOpen(true)}}><Settings2 size={20}/></button>}<button className="icon-btn" aria-label={sideOpen?"Hide room sidebar":"Show room sidebar"} onClick={()=>setSideOpen(v=>!v)}>{sideOpen?<PanelRightClose size={20}/>:<PanelRightOpen size={20}/>}</button></div>
   </header>
-  {error&&<div role="alert" className="toast error">{error}{movie&&<button className="button text-button" onClick={()=>refresh().catch(e=>setError(e.message))}>Retry media</button>}<button className="icon-btn" aria-label="Dismiss" onClick={()=>setError("")}><X size={18}/></button></div>}
+  {host&&<div className="room-code-bar"><div className="room-code-details"><span>Room code</span><input aria-label="Host room code" ref={codeField} readOnly value={room.code.match(/.{1,4}/g)?.join("-")||room.code} onFocus={e=>e.currentTarget.select()}/></div><button className="button subtle" onClick={copyRoomCode}><Copy size={16}/> {codeCopied?"Copied!":"Copy code"}</button></div>}
+  {(status==="Access denied"||status==="Another tab connected")&&<div className="room-reconnect"><button className="button subtle" onClick={()=>{setError("");setReconnectKey(v=>v+1)}}>Reconnect</button>{status==="Access denied"&&<button className="button text-button" onClick={()=>{manualExit.current=true;exitRef.current()}}>Back to rooms</button>}</div>}
+  {error&&<div role="alert" className="toast error">{error}{movie&&connected&&<button className="button text-button" onClick={()=>refresh().catch(e=>setError(e.message))}>Retry media</button>}<button className="icon-btn" aria-label="Dismiss" onClick={()=>setError("")}><X size={18}/></button></div>}
   {notice&&<div className="toast" role="status">{notice}<button className="icon-btn" aria-label="Dismiss" onClick={()=>setNotice("")}><X size={17}/></button></div>}
   <main className={"watch-layout "+(!sideOpen?"side-hidden":"")}>
    <section className="theater">
@@ -150,10 +182,9 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
     </div><button className="button subtle" onClick={()=>{setSideOpen(true);setSideTab("crew")}}><Users size={18}/> <span>{online.length}</span></button></div>
    </section>
    {sideOpen&&<aside className="room-side"><div className="side-tabs"><button className={sideTab==="chat"?"active":""} onClick={()=>setSideTab("chat")}><MessageCircle size={18}/> Chat</button><button className={sideTab==="crew"?"active":""} onClick={()=>setSideTab("crew")}><Users size={18}/> The crew <span>{online.length}</span></button></div>
-    {sideTab==="chat"?<><div className="messages">{room.messages.length?room.messages.map(m=><div key={m.id} className={"chat-message "+(m.user_id===user.id?"own":"")}><span className="avatar chat-avatar">{m.username[0]?.toUpperCase()}</span><div><div className="message-meta"><strong>{m.user_id===user.id?"You":m.username}</strong><small>{new Date(m.created_at).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}</small></div><p>{m.text}</p></div></div>):<div className="chat-empty"><MessageCircle size={28}/><p>Say hello to the room.</p></div>}<div ref={messageEnd}/></div><form className="send" onSubmit={e=>{e.preventDefault();if(chat.trim()&&connected){emit({type:"CHAT",text:chat});setChat("")}}}><input aria-label="Message" placeholder="Say something…" maxLength={1500} value={chat} onChange={e=>setChat(e.target.value)}/><button className="button primary" aria-label="Send message" disabled={!connected||!chat.trim()}><Send size={18}/></button></form></>:<div className="crew-list">{room.participants.map(p=><div className="crew-person" key={p.id}><span className={"avatar "+(speaking.has(p.id)?"speaking":"")}>{p.username[0]?.toUpperCase()}<span className={"presence-dot "+(p.online?"online":"")}/></span><div><strong>{p.id===user.id?"You":p.username}</strong><small>{p.id===room.host_id?"Host · ":""}{p.buffering?"Buffering":p.voice?"In voice":p.online?"Online":"Offline"}</small></div>{p.voice&&<Mic size={16} className="voice-icon"/>}{host&&p.id!==user.id&&<button className="button text-button" onClick={()=>{if(window.confirm("Remove "+p.username+" from this room?"))emit({type:"REMOVE",user_id:p.id})}}>Remove</button>}</div>)}{host&&<button className="button subtle full" onClick={inviteViewer}><Link2 size={17}/> Invite a viewer</button>}</div>}
+    {sideTab==="chat"?<><div className="messages">{room.messages.length?room.messages.map(m=><div key={m.id} className={"chat-message "+(m.user_id===user.id?"own":"")}><span className="avatar chat-avatar">{m.username[0]?.toUpperCase()}</span><div><div className="message-meta"><strong>{m.user_id===user.id?"You":m.username}</strong><small>{new Date(m.created_at).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}</small></div><p>{m.text}</p></div></div>):<div className="chat-empty"><MessageCircle size={28}/><p>Say hello to the room.</p></div>}<div ref={messageEnd}/></div><form className="send" onSubmit={e=>{e.preventDefault();if(chat.trim()&&connected){emit({type:"CHAT",text:chat});setChat("")}}}><input aria-label="Message" placeholder="Say something…" maxLength={1500} value={chat} onChange={e=>setChat(e.target.value)}/><button className="button primary" aria-label="Send message" disabled={!connected||!chat.trim()}><Send size={18}/></button></form></>:<div className="crew-list">{room.participants.map(p=><div className="crew-person" key={p.id}><span className={"avatar "+(speaking.has(p.id)?"speaking":"")}>{p.username[0]?.toUpperCase()}<span className={"presence-dot "+(p.online?"online":"")}/></span><div><strong>{p.id===user.id?"You":p.username}</strong><small>{p.id===room.host_id?"Host · ":""}{p.buffering?"Buffering":p.voice?"In voice":p.online?"Online":"Offline"}</small></div>{p.voice&&<Mic size={16} className="voice-icon"/>}{host&&p.id!==user.id&&<button className="button text-button" onClick={()=>{if(window.confirm("Remove "+p.username+" from this room?"))emit({type:"REMOVE",user_id:p.id})}}>Remove</button>}</div>)}</div>}
    </aside>}
   </main>
-  {host&&inviteOpen&&<div className="overlay" onClick={()=>!inviting&&setInviteOpen(false)}><section className="modal" role="dialog" aria-modal="true" aria-label="Invite a viewer" onClick={e=>e.stopPropagation()}><button className="modal-close icon-btn" aria-label="Close" onClick={()=>setInviteOpen(false)} disabled={inviting}><X size={19}/></button><span className="modal-icon"><Link2 size={24}/></span><h2>Invite to room</h2><p>Only the invited verified email can use the link.</p><form onSubmit={async e=>{e.preventDefault();setInviting(true);setInviteLink("");setError("");try{const result=await api<{url:string}>("/api/rooms/"+initial.code+"/invite",token,{method:"POST",body:JSON.stringify({email:inviteEmail})});setInviteLink(result.url)}catch(e){setError(e instanceof Error?e.message:"Could not create invitation")}finally{setInviting(false)}}}><label>Viewer email<input type="email" required value={inviteEmail} onChange={e=>{setInviteEmail(e.target.value);setInviteLink("")}} placeholder="name@example.com"/></label><button className="button primary" disabled={inviting}>{inviting?"Creating…":"Create invitation"}</button></form>{inviteLink&&<><label>Private invite link<input readOnly value={inviteLink} onFocus={e=>e.target.select()}/></label><button className="button subtle" onClick={async()=>{try{await navigator.clipboard.writeText(inviteLink);setNotice("Invitation copied.");setInviteOpen(false)}catch{setNotice("Select and copy the invitation link.")}}}><Copy size={17}/> Copy link</button></>}{error&&<p className="inline-error">{error}</p>}</section></div>}
-  {host&&settingsOpen&&<div className="overlay" onClick={()=>setSettingsOpen(false)}><section className="modal" role="dialog" aria-modal="true" aria-label="Room settings" onClick={e=>e.stopPropagation()}><button className="modal-close icon-btn" aria-label="Close" onClick={()=>setSettingsOpen(false)}><X size={19}/></button><span className="modal-icon"><Settings2 size={24}/></span><h2>Room settings</h2><form onSubmit={e=>{e.preventDefault();emit({type:"SET_MOVIE",movie_id:modeMovie||null});setSettingsOpen(false)}}><label>Room mode<select value={modeMovie} onChange={e=>setModeMovie(e.target.value)}><option value="">Lounge — no movie</option>{movies.map(m=><option value={m.id} key={m.id}>Theater — {m.title}</option>)}</select></label><button className="button primary" disabled={!connected||modeMovie===movieId}>Switch mode</button></form>{movie&&<label className="check"><input type="checkbox" checked={room.group_wait} onChange={e=>emit({type:"GROUP_WAIT",enabled:e.target.checked})}/> Wait for buffering viewers</label>}<button className="button danger" disabled={!connected} onClick={()=>{if(window.confirm("Close this room for everyone?"))emit({type:"CLOSE"})}}><LogOut size={17}/> Close room</button></section></div>}
+  {host&&settingsOpen&&<div className="overlay" onClick={()=>setSettingsOpen(false)}><section className="modal" role="dialog" aria-modal="true" aria-label="Room settings" onClick={e=>e.stopPropagation()}><button className="modal-close icon-btn" aria-label="Close" onClick={()=>setSettingsOpen(false)}><X size={19}/></button><span className="modal-icon"><Settings2 size={24}/></span><h2>Room settings</h2><form onSubmit={e=>{e.preventDefault();emit({type:"SET_MOVIE",movie_id:modeMovie||null});setSettingsOpen(false)}}><label>Room mode<select value={modeMovie} onChange={e=>setModeMovie(e.target.value)}><option value="">Lounge — no movie</option>{movies.map(m=><option value={m.id} key={m.id}>Theater — {m.title}</option>)}</select></label><button className="button primary" disabled={!connected||modeMovie===movieId}>Switch mode</button></form>{movie&&<label className="check"><input type="checkbox" checked={room.group_wait} onChange={e=>emit({type:"GROUP_WAIT",enabled:e.target.checked})}/> Wait for buffering viewers</label>}<button className="button danger" disabled={leaving} onClick={leave}><LogOut size={17}/> Close room</button></section></div>}
  </div>
 }

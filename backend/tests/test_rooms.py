@@ -43,7 +43,7 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
         assert client.get("/api/media/"+movie_id+"/metadata",headers=headers("viewer")).status_code==403
         assert client.delete("/api/movies/"+movie_id,headers=headers("viewer")).status_code==403
         assert client.post("/api/movies/upload",headers=headers("viewer"),files={"file":("test.mp4",b"test","video/mp4")},data={"title":"test","rights_confirmed":"true"}).status_code==403
-        r=client.post("/api/rooms",headers=headers("host"),json={"movie_id":movie_id,"password":"test"})
+        r=client.post("/api/rooms",headers=headers("host"),json={"movie_id":movie_id})
         assert r.status_code==201,r.text
         assert client.get("/api/rooms",headers=headers("host")).status_code==200
         profile=client.patch("/api/auth/profile",headers=headers("host"),json={"username":"Cinema Host"})
@@ -52,19 +52,17 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
         assert client.get("/api/rooms/"+code,headers=headers("viewer")).status_code==403
         assert client.post("/api/media/"+movie_id+"/authorize",headers=headers("viewer"),json={"room_code":code}).status_code==403
         assert client.post("/api/media/"+movie_id+"/authorize",headers=headers("host"),json={"room_code":code}).json()["url"]=="https://example.invalid/authorized-object"
-        assert client.post("/api/rooms/"+code+"/join",headers=headers("viewer"),json={"password":"wrong"}).status_code==403
-        invite_route="/api/rooms/"+code+"/invite"
-        assert client.post(invite_route,headers=headers("viewer"),json={"email":"third@example.test"}).status_code==403
-        assert client.post("/api/rooms/"+code+"/join",headers=headers("viewer"),json={"password":"test"}).status_code==403
-        from urllib.parse import urlparse, parse_qs
+        assert client.post("/api/rooms/"+code+"/join").status_code==401
+        assert client.post("/api/rooms/"+code+"/join",headers=headers("unverified")).status_code==403
+        assert client.post("/api/rooms/000000000000/join",headers=headers("viewer")).status_code==404
+        assert client.post("/api/rooms/"+code+"/invite",headers=headers("host"),json={"email":"third@example.test"}).status_code==404
+        formatted="-".join(code[i:i+4].lower() for i in range(0,len(code),4))
         for viewer in ["viewer","third"]:
-            invitation=client.post(invite_route,headers=headers("host"),json={"email":viewer+"@example.test"})
-            assert invitation.status_code==200,invitation.text
-            token=parse_qs(urlparse(invitation.json()["url"]).query)["invite"][0]
-            assert client.post("/api/rooms/"+code+"/join",headers=headers("outsider"),json={"password":"test","invite_token":token}).status_code==403
-            assert client.post("/api/rooms/"+code+"/join",headers=headers(viewer),json={"password":"wrong","invite_token":token}).status_code==403
-            assert client.post("/api/rooms/"+code+"/join",headers=headers(viewer),json={"password":"test","invite_token":token}).status_code==200
-        assert client.post(invite_route,headers=headers("viewer"),json={"email":"third@example.test"}).status_code==403
+            assert client.post("/api/rooms/"+formatted+"/join",headers=headers(viewer)).status_code==200
+            repeat=client.post("/api/rooms/"+code+"/join",headers=headers(viewer))
+            assert repeat.status_code==200
+            assert sum(p["id"]==viewer for p in repeat.json()["participants"])==1
+        assert client.post("/api/rooms/"+code+"/close",headers=headers("viewer")).status_code==403
         route="/ws/rooms/"+code
         origin={"Origin":"http://localhost:3000"}
         with client.websocket_connect(route,headers=origin) as h:
@@ -76,7 +74,6 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
                     t.receive_json();h.receive_json();v.receive_json()
                     h.send_json({"type":"TRANSFER","user_id":"viewer"})
                     assert h.receive_json()["type"]=="ERROR"
-                    time.sleep(.05)
                     h.send_json({"type":"PLAY","revision":0})
                     states=[ws.receive_json()["state"] for ws in [h,v,t]]
                     assert all(state==states[0] for state in states)
@@ -88,7 +85,12 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
                     assert all(r["state"]["status"]=="playing" for r in events)
                     assert all(any(p["id"]=="third" and p["buffering"] for p in r["participants"]) for r in events)
 
-                    time.sleep(.05)
+                    # A distinct immediate chat/reaction must not be dropped by a shared throttle.
+                    v.send_json({"type":"CHAT","text":"Room code works"})
+                    v.send_json({"type":"REACTION","emoji":"✨"})
+                    for ws in [h,v,t]:
+                        assert ws.receive_json()["message"]["text"]=="Room code works"
+                        assert ws.receive_json()["emoji"]=="✨"
                     h.send_json({"type":"LEAVE"})
                     for ws in [h,v,t]:
                         assert ws.receive_json()["type"]=="CLOSED"
@@ -138,7 +140,6 @@ def test_admin_upload_progress(monkeypatch):
 
 
 def test_lounge_and_theater_modes(monkeypatch):
-    from urllib.parse import parse_qs, urlparse
     Base.metadata.create_all(engine)
     def fake_identity(token):
         return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
@@ -160,9 +161,7 @@ def test_lounge_and_theater_modes(monkeypatch):
         assert room["name"]=="After Hours" and room["mode"]=="lounge"
         assert room["movie"] is None and room["state"] is None
         assert client.post("/api/media/"+movie_id+"/authorize",headers=host,json={"room_code":code}).status_code==403
-        invitation=client.post("/api/rooms/"+code+"/invite",headers=host,json={"email":"loungeviewer@example.test"})
-        invite_token=parse_qs(urlparse(invitation.json()["url"]).query)["invite"][0]
-        assert client.post("/api/rooms/"+code+"/join",headers=viewer,json={"invite_token":invite_token}).status_code==200
+        assert client.post("/api/rooms/"+code+"/join",headers=viewer).status_code==200
         assert client.get("/api/rooms/"+code+"/voice-config",headers=viewer).status_code==200
         route="/ws/rooms/"+code
         with client.websocket_connect(route,headers=origin) as h:
@@ -275,3 +274,55 @@ def test_storage_configuration_and_compatibility(monkeypatch):
         media.client()
     assert err.value.status_code == 503
     assert "R2_BUCKET" in err.value.detail
+
+
+def test_room_code_removal_rejoin_capacity_and_reliable_close(monkeypatch):
+    from fastapi import WebSocketDisconnect
+    import pytest
+    Base.metadata.create_all(engine)
+    def identity(token):
+        return {"id": token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+    monkeypatch.setattr(main,"verify_token",identity)
+    monkeypatch.setattr(security,"verify_token",identity)
+    auth=lambda who:{"Authorization":"Bearer "+who}
+    origin={"Origin":"http://localhost:3000"}
+    with TestClient(main.app) as client:
+        created=client.post("/api/rooms",headers=auth("host"),json={"name":"Code-only room"})
+        code=created.json()["code"];route="/api/rooms/"+code;ws_route="/ws/rooms/"+code
+        assert len(code)==12 and created.status_code==201
+        assert client.post(route+"/join",headers=auth("member1")).status_code==200
+        for i in range(2,8):
+            assert client.post(route+"/join",headers=auth("member"+str(i))).status_code==200
+        assert client.post(route+"/join",headers=auth("overflow")).status_code==409
+        with client.websocket_connect(ws_route,headers=origin) as host:
+            host.send_json({"token":"host"});host.receive_json()
+            with client.websocket_connect(ws_route,headers=origin) as viewer:
+                viewer.send_json({"token":"member1"});viewer.receive_json();host.receive_json()
+                # Joining from another tab closes the first socket deliberately.
+                with client.websocket_connect(ws_route,headers=origin) as replacement:
+                    replacement.send_json({"token":"member1"})
+                    assert replacement.receive_json()["type"]=="ROOM";host.receive_json()
+                    with pytest.raises(WebSocketDisconnect) as disconnected:
+                        viewer.receive_json()
+                    assert disconnected.value.code==4001
+                    # Viewer cannot close the room.
+                    replacement.send_json({"type":"CLOSE"})
+                    assert replacement.receive_json()["type"]=="ERROR"
+                    # Viewer retains membership after stepping out.
+                    replacement.send_json({"type":"LEAVE"})
+                event=host.receive_json()
+                assert event["type"]=="ROOM"
+                assert not next(p for p in event["room"]["participants"] if p["id"]=="member1")["online"]
+            assert client.post(route+"/join",headers=auth("member1")).status_code==200
+            with client.websocket_connect(ws_route,headers=origin) as viewer:
+                viewer.send_json({"token":"member1"});viewer.receive_json();host.receive_json()
+                host.send_json({"type":"REMOVE","user_id":"member1"})
+                assert viewer.receive_json()["type"]=="REMOVED"
+                assert all(p["id"]!="member1" for p in host.receive_json()["room"]["participants"])
+            assert client.get(route,headers=auth("member1")).status_code==403
+            assert client.post(route+"/join",headers=auth("member1")).status_code==403
+            assert all(r["code"]!=code for r in client.get("/api/rooms",headers=auth("member1")).json())
+            assert client.post(route+"/join",headers=auth("overflow")).status_code==200
+            assert client.post(route+"/close",headers=auth("host")).status_code==200
+            assert host.receive_json()["type"]=="CLOSED"
+        assert client.post(route+"/join",headers=auth("overflow")).status_code==404

@@ -21,11 +21,11 @@ export default function Home(){
  const [rooms,setRooms]=useState<RoomSummary[]>([]),[movies,setMovies]=useState<Movie[]>([]),[room,setRoom]=useState<Room|null>(null),[tab,setTab]=useState<Tab>("home");
  const [modal,setModal]=useState<Modal>(null),[menuOpen,setMenuOpen]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
  const [signup,setSignup]=useState(false),[email,setEmail]=useState(""),[password,setPassword]=useState(""),[username,setUsername]=useState("");
- const [joinLink,setJoinLink]=useState(""),[inviteToken,setInviteToken]=useState(""),[joinPassword,setJoinPassword]=useState("");
- const [mode,setMode]=useState<RoomMode>("theater"),[roomName,setRoomName]=useState(""),[roomPassword,setRoomPassword]=useState(""),[selected,setSelected]=useState<Movie|null>(null),[query,setQuery]=useState("");
+ const [joinCode,setJoinCode]=useState("");
+ const [mode,setMode]=useState<RoomMode>("theater"),[roomName,setRoomName]=useState(""),[selected,setSelected]=useState<Movie|null>(null),[query,setQuery]=useState("");
  const [storage,setStorage]=useState<{movie_count:number;total_bytes:number}|null>(null),[uploadFile,setUploadFile]=useState<File|null>(null),[dragging,setDragging]=useState(false);
  const [uploadStatus,setUploadStatus]=useState<UploadStatus|null>(null),[uploading,setUploading]=useState(false);
- const uploadActive=useRef(false);
+ const uploadActive=useRef(false),pendingJoin=useRef(false),restoredUser=useRef<string|null>(null);
  const admin=!!session&&user?.id===session.user.id&&user.admin;
  const token=session?.access_token;
  const signedIn=!!session;
@@ -37,10 +37,14 @@ export default function Home(){
   const {data}=client.auth.onAuthStateChange((_,s)=>setSession(s));
   return()=>data.subscription.unsubscribe();
  },[]);
- useEffect(()=>{const params=new URLSearchParams(location.search);const code=params.get("room");if(code){setJoinLink(code);setInviteToken(params.get("invite")||"")}},[]);
+ useEffect(()=>{
+  // Old room links may prefill a code, but never grant membership or bypass sign-in.
+  const url=new URL(location.href),code=url.searchParams.get("room");
+  if(code){setJoinCode(code);pendingJoin.current=true;url.searchParams.delete("room");url.searchParams.delete("invite");history.replaceState(null,"",url.pathname+url.search+url.hash)}
+ },[]);
  useEffect(()=>{
   let active=true;
-  if(!token){setUser(null);setMovies([]);setRoom(null);setRooms([]);setStorage(null);setSelected(null);setTab("home");return;}
+  if(!token){restoredUser.current=null;setUser(null);setMovies([]);setRoom(null);setRooms([]);setStorage(null);setSelected(null);setTab("home");return;}
   async function load(){
    const u=await api<User>("/api/auth/me",token!);if(!active)return;
    setUser(u);setUsername(u.username);
@@ -50,7 +54,17 @@ export default function Home(){
   }
   load().catch(e=>{if(active)setError(e.message)});return()=>{active=false};
  },[token]);
- useEffect(()=>{if(signedIn&&joinLink&&inviteToken)setModal("join")},[signedIn,inviteToken]); // open a received invitation after signing in
+ useEffect(()=>{
+  if(!token||!user||user.id!==session?.user.id||restoredUser.current===user.id)return;
+  restoredUser.current=user.id;
+  if(pendingJoin.current){pendingJoin.current=false;setModal("join");return}
+  let saved: {code:string;userId:string}|null=null;
+  try{saved=JSON.parse(sessionStorage.getItem("nyxerus-active-room")||"null")}catch{}
+  if(!saved||saved.userId!==user.id||typeof saved.code!=="string")return;
+  let active=true;
+  api<Room>("/api/rooms/"+encodeURIComponent(saved.code),token).then(r=>{if(active){setRoom(r);setModal(null)}}).catch(()=>{if(active){try{sessionStorage.removeItem("nyxerus-active-room")}catch{}setError("Your previous room is no longer available.")}});
+  return()=>{active=false};
+ },[token,user?.id,session?.user.id]);
  useEffect(()=>{
   if(!uploading)return;
   const warn=(event:BeforeUnloadEvent)=>{event.preventDefault();event.returnValue=""};
@@ -70,26 +84,28 @@ export default function Home(){
    const res=signup?await supabase.auth.signUp({email,password}):await supabase.auth.signInWithPassword({email,password});
    if(res.error)throw res.error;
    if(signup&&!res.data.session)setNotice("Check your email to confirm your account.");
-   else{setModal(joinLink?"join":null);setPassword("")}
+   else{setModal(pendingJoin.current||joinCode?"join":null);pendingJoin.current=false;setPassword("")}
   })
  }
- function enter(r:Room){setRoom(r);setModal(null);setJoinLink("");setInviteToken("");setJoinPassword("");history.replaceState(null,"","?room="+r.code)}
+ function enter(r:Room){
+  setRoom(r);setModal(null);setJoinCode("");pendingJoin.current=false;
+  if(session?.user.id)try{sessionStorage.setItem("nyxerus-active-room",JSON.stringify({code:r.code,userId:session.user.id}))}catch{}
+ }
  async function join(e:React.FormEvent){
   e.preventDefault();if(!token)return;
   await action(async()=>{
-   let code=joinLink.trim(),invitation=inviteToken;
-   if(code.startsWith("https://")||code.startsWith("http://")){const link=new URL(code);if(link.origin!==location.origin)throw Error("Use a Nyxerus Nights room invitation.");code=link.searchParams.get("room")||"";invitation=link.searchParams.get("invite")||""}
-   if(!code)throw Error("Enter a room invitation or room code.");
-   enter(await api<Room>("/api/rooms/"+encodeURIComponent(code.toUpperCase())+"/join",token,{method:"POST",body:JSON.stringify({password:joinPassword,invite_token:invitation})}));
+   const code=joinCode.replace(/[\s-]/g,"").toUpperCase();
+   if(!/^[0-9A-F]{12}$/.test(code))throw Error("Enter the 12-character room code from your host.");
+   enter(await api<Room>("/api/rooms/"+encodeURIComponent(code)+"/join",token,{method:"POST"}));
   })
  }
- function openJoin(){show(signedIn?"join":"auth")}
+ function openJoin(){if(!signedIn)pendingJoin.current=true;show(signedIn?"join":"auth")}
  function openCreate(nextMode:RoomMode="theater",movie:Movie|null=null){
-  if(!admin)return;setMode(nextMode);setSelected(movie);setRoomName("");setRoomPassword("");show("create")
+  if(!admin)return;setMode(nextMode);setSelected(movie);setRoomName("");show("create")
  }
  async function create(e:React.FormEvent){
   e.preventDefault();if(!token||!admin||mode==="theater"&&!selected)return;
-  await action(async()=>enter(await api<Room>("/api/rooms",token,{method:"POST",body:JSON.stringify({movie_id:mode==="theater"?selected!.id:null,name:roomName,password:roomPassword})})))
+  await action(async()=>enter(await api<Room>("/api/rooms",token,{method:"POST",body:JSON.stringify({movie_id:mode==="theater"?selected!.id:null,name:roomName})})))
  }
  async function rejoin(r:RoomSummary){if(token)await action(async()=>enter(await api<Room>("/api/rooms/"+r.code,token)))}
  function openUpload(){if(!admin)return;setUploadFile(null);setUploadStatus(null);show("upload")}
@@ -151,8 +167,8 @@ export default function Home(){
   }catch(e){setUploadStatus(old=>old?{...old,reconnecting:false,error:e instanceof Error?e.message:"Upload failed. Try again."}:old)}
   finally{stopped=true;controller.abort();clearTimeout(timer);uploadActive.current=false;setUploading(false);setBusy(false)}
  }
- async function signOut(){if(uploadActive.current)return;setMenuOpen(false);setModal(null);setRoom(null);setUser(null);await supabase?.auth.signOut();setTab("home")}
- const exit=useCallback(()=>{setRoom(null);history.replaceState(null,"","/");void refreshRooms()},[refreshRooms]);
+ async function signOut(){if(uploadActive.current)return;try{sessionStorage.removeItem("nyxerus-active-room")}catch{}setMenuOpen(false);setModal(null);setRoom(null);setUser(null);await supabase?.auth.signOut();setTab("home")}
+ const exit=useCallback((reason?:string)=>{setRoom(null);try{sessionStorage.removeItem("nyxerus-active-room")}catch{}if(reason)setError(reason);void refreshRooms()},[refreshRooms]);
 
  if(loading)return <div className="loading-screen"><Orbit size={42}/><span>Opening Nyxerus Nights…</span></div>;
  if(room&&token&&user&&user.id===session?.user.id)return <WatchRoom initial={room} token={token} user={user} movies={admin?movies:[]} onExit={exit}/>;
@@ -170,8 +186,8 @@ export default function Home(){
   {error&&!modal&&<div role="alert" className="toast error">{error}<button className="icon-btn" onClick={()=>setError("")} aria-label="Dismiss error"><X size={17}/></button></div>}
   {!supabase&&<div role="alert" className="toast error">Sign-in service needs configuration.</div>}
   {!signedIn?<main className="landing-main">
-    <section className="landing-hero cosmic-scene"><div className="hero-content"><div className="tiny-label"><Sparkles size={16}/> YOUR PRIVATE CINEMA</div><h1>Different worlds.<br/><em>Same vibe.</em></h1><p>Movie nights, long conversations, and rooms for your people. Wherever everyone is.</p><div className="hero-actions"><button className="button primary" onClick={openJoin}>Enter the room <ArrowRight size={18}/></button><button className="button glass" onClick={()=>{setSignup(true);show("auth")}}>Create account</button></div></div><div className="scene-caption"><span className="glow-dot"/> Private rooms · Invite only</div></section>
-    <div className="landing-bottom"><div><Film size={23}/><strong>Watch together</strong><small>One movie, synchronized playback.</small></div><div><Headphones size={23}/><strong>Stay in the room</strong><small>Talk and chat, even without a movie.</small></div><div><Users size={23}/><strong>Your people only</strong><small>Every invite is private.</small></div></div>
+    <section className="landing-hero cosmic-scene"><div className="hero-content"><div className="tiny-label"><Sparkles size={16}/> YOUR PRIVATE CINEMA</div><h1>Different worlds.<br/><em>Same vibe.</em></h1><p>Movie nights, long conversations, and rooms for your people. Wherever everyone is.</p><div className="hero-actions"><button className="button primary" onClick={openJoin}>Enter the room <ArrowRight size={18}/></button><button className="button glass" onClick={()=>{setSignup(true);show("auth")}}>Create account</button></div></div><div className="scene-caption"><span className="glow-dot"/> Private rooms · Room code entry</div></section>
+    <div className="landing-bottom"><div><Film size={23}/><strong>Watch together</strong><small>One movie, synchronized playback.</small></div><div><Headphones size={23}/><strong>Stay in the room</strong><small>Talk and chat, even without a movie.</small></div><div><Users size={23}/><strong>Your people only</strong><small>Join with a code from your host.</small></div></div>
   </main>:<main className="social-main">
    {tab==="collection"&&admin?<section className="collection">
     <div className="section-title"><div><button className="back-link" onClick={()=>navigate("home")}><ArrowLeft size={16}/> Home</button><h1>The collection</h1><p>Your private movies, ready for the next room.</p></div><button className="button primary" onClick={openUpload}><Plus size={19}/> Add a movie</button></div>
@@ -193,8 +209,8 @@ export default function Home(){
     <section className="rooms-section"><div className="section-title"><div><h2>{tab==="home"?"Your rooms":tab==="theater"?"Theater rooms":"Lounge rooms"}</h2><span className="muted">Pick up where you left off.</span></div><button className="button text-button" onClick={refreshRooms}>Refresh <ArrowRight size={15}/></button></div>
      {filteredRooms.length?<div className="room-grid">{filteredRooms.map(r=><button key={r.code} className="room-card" onClick={()=>rejoin(r)} disabled={busy}>
       <div className={"room-cover "+r.mode}>{r.poster_url&&r.mode==="theater"?<img src={r.poster_url} alt=""/>:null}<div className="room-cover-shade"/><span className="room-mode">{r.mode==="lounge"?<Headphones size={15}/>:<Film size={15}/>} {r.mode==="lounge"?"Lounge":"Theater"}</span><span className={"room-online "+(r.online_count>0?"live":"")}><span/>{r.online_count>0?r.online_count+" online":"Open"}</span></div>
-      <div className="room-card-body"><div><strong>{r.title}</strong><small>{r.movie_title||"Voice & text chat"} · {r.host?"Host":"Member"}</small></div><ArrowRight size={20}/></div>
-     </button>)}</div>:<div className="empty-state"><span className="empty-icon">{tab==="theater"?<Film size={29}/>:tab==="lounge"?<Headphones size={29}/>:<Orbit size={31}/>}</span><h3>No rooms yet</h3><p>{admin?"Start a room and invite your people.":"Your invited rooms will appear here."}</p><button className="button subtle" onClick={admin?()=>openCreate(tab==="lounge"?"lounge":"theater"):openJoin}>{admin?<Plus size={16}/>:<Link2 size={16}/>} {admin?"Start room":"Join room"}</button></div>}
+      <div className="room-card-body"><div><strong>{r.title}</strong><small>{r.movie_title||"Voice & text chat"} · {r.host?"Host":"Member"}</small>{r.host&&<span className="card-room-code">Code: {r.code.match(/.{1,4}/g)?.join("-")||r.code}</span>}</div><ArrowRight size={20}/></div>
+     </button>)}</div>:<div className="empty-state"><span className="empty-icon">{tab==="theater"?<Film size={29}/>:tab==="lounge"?<Headphones size={29}/>:<Orbit size={31}/>}</span><h3>No rooms yet</h3><p>{admin?"Start a room and share its code.":"Rooms you join will appear here."}</p><button className="button subtle" onClick={admin?()=>openCreate(tab==="lounge"?"lounge":"theater"):openJoin}>{admin?<Plus size={16}/>:<Link2 size={16}/>} {admin?"Start room":"Join room"}</button></div>}
     </section>
     {admin&&<div className="admin-shortcut"><div><Library size={22}/><span><strong>The collection</strong><small>{movies.length} movies · Manage private media</small></span></div><button className="button subtle" onClick={()=>navigate("collection")}>Open collection <ArrowRight size={16}/></button></div>}
    </>}
@@ -204,8 +220,8 @@ export default function Home(){
   {modal&&<div className="overlay" onClick={close}><section className={"modal "+(modal==="upload"?"upload-modal":"")} role="dialog" aria-modal="true" aria-label={modal==="auth"?"Account":modal==="join"?"Join room":modal==="create"?"Start room":modal==="upload"?"Add a movie":"Profile settings"} onClick={e=>e.stopPropagation()}>
     <button className="modal-close icon-btn" disabled={busy||uploading} onClick={close} aria-label="Close dialog"><X size={20}/></button>
     {modal==="auth"&&<><span className="modal-icon"><Orbit size={25}/></span><h2>{signup?"Make yourself at home.":"Welcome back."}</h2><p>{signup?"Create your account to join private rooms.":"Sign in to join your people."}</p><form onSubmit={auth}><label>Email<input required type="email" autoComplete="email" value={email} onChange={e=>setEmail(e.target.value)}/></label><label>Password<input required type="password" autoComplete={signup?"new-password":"current-password"} minLength={6} value={password} onChange={e=>setPassword(e.target.value)}/></label><button className="button primary" disabled={busy}>{busy?<LoaderCircle className="spin" size={18}/>:null}{signup?"Create account":"Sign in"} <ArrowRight size={17}/></button></form><button className="button text-button" onClick={()=>{setSignup(!signup);setError("");setNotice("")}}>{signup?"Already have an account? Sign in":"New here? Create an account"}</button></>}
-    {modal==="join"&&<><span className="modal-icon"><Link2 size={25}/></span><h2>Join room</h2><p>Enter the private invitation from your host.</p><form onSubmit={join}><label>Invitation link or room code<input required value={joinLink} onChange={e=>{setJoinLink(e.target.value);setInviteToken("")}} placeholder="Paste your room invitation"/></label><label>Password, if needed<input type="password" value={joinPassword} onChange={e=>setJoinPassword(e.target.value)} placeholder="Optional"/></label><button className="button primary" disabled={busy}>Enter room <ArrowRight size={17}/></button></form></>}
-    {modal==="create"&&admin&&<><span className="modal-icon"><Plus size={25}/></span><h2>Start room</h2><p>Choose how you're spending tonight.</p><form onSubmit={create}><div className="mode-picker"><button type="button" className={mode==="theater"?"mode-option selected":"mode-option"} onClick={()=>setMode("theater")}><Film size={23}/><strong>Theater</strong><small>Watch together</small></button><button type="button" className={mode==="lounge"?"mode-option selected":"mode-option"} onClick={()=>setMode("lounge")}><Headphones size={23}/><strong>Lounge</strong><small>Just chat</small></button></div><label>Room name<input value={roomName} maxLength={80} onChange={e=>setRoomName(e.target.value)} placeholder={mode==="theater"?"Movie night":"After hours"}/></label>{mode==="theater"&&<label>Movie<select required value={selected?.id||""} onChange={e=>setSelected(movies.find(m=>m.id===e.target.value)||null)}><option value="">Choose from the collection</option>{movies.map(m=><option value={m.id} key={m.id}>{m.title}</option>)}</select></label>}{mode==="theater"&&!movies.length&&<button className="button subtle" type="button" onClick={openUpload}><Upload size={17}/> Add a movie first</button>}<label>Room password<input type="password" value={roomPassword} onChange={e=>setRoomPassword(e.target.value)} maxLength={100} placeholder="Optional"/></label><button className="button primary" disabled={busy||mode==="theater"&&!selected}>Start room <ArrowRight size={17}/></button></form></>}
+    {modal==="join"&&<><span className="modal-icon"><Link2 size={25}/></span><h2>Join room</h2><p>Enter the room code from your host.</p><form onSubmit={join}><label>Room code<input className="room-code-input" required value={joinCode} onChange={e=>setJoinCode(e.target.value.toUpperCase())} placeholder="ABCD-EF12-3456" maxLength={18} autoComplete="off" autoCapitalize="characters" spellCheck={false}/></label><button className="button primary" disabled={busy}>Enter room <ArrowRight size={17}/></button></form></>}
+    {modal==="create"&&admin&&<><span className="modal-icon"><Plus size={25}/></span><h2>Start room</h2><p>Choose how you're spending tonight.</p><form onSubmit={create}><div className="mode-picker"><button type="button" className={mode==="theater"?"mode-option selected":"mode-option"} onClick={()=>setMode("theater")}><Film size={23}/><strong>Theater</strong><small>Watch together</small></button><button type="button" className={mode==="lounge"?"mode-option selected":"mode-option"} onClick={()=>setMode("lounge")}><Headphones size={23}/><strong>Lounge</strong><small>Just chat</small></button></div><label>Room name<input value={roomName} maxLength={80} onChange={e=>setRoomName(e.target.value)} placeholder={mode==="theater"?"Movie night":"After hours"}/></label>{mode==="theater"&&<label>Movie<select required value={selected?.id||""} onChange={e=>setSelected(movies.find(m=>m.id===e.target.value)||null)}><option value="">Choose from the collection</option>{movies.map(m=><option value={m.id} key={m.id}>{m.title}</option>)}</select></label>}{mode==="theater"&&!movies.length&&<button className="button subtle" type="button" onClick={openUpload}><Upload size={17}/> Add a movie first</button>}<button className="button primary" disabled={busy||mode==="theater"&&!selected}>Start room <ArrowRight size={17}/></button></form></>}
     {modal==="profile"&&signedIn&&<><span className="avatar large">{(user?.username||"?").charAt(0).toUpperCase()}</span><h2>Profile settings</h2><form onSubmit={e=>{e.preventDefault();void action(async()=>{setUser(await api<User>("/api/auth/profile",token!,{method:"PATCH",body:JSON.stringify({username})}));setModal(null)})}}><label>Display name<input required maxLength={80} value={username} onChange={e=>setUsername(e.target.value)}/></label><label>Email<input readOnly value={user?.email||""}/></label><button className="button primary" disabled={busy}>Save profile <Check size={17}/></button></form></>}
     {modal==="upload"&&admin&&<><span className="modal-icon"><Upload size={25}/></span><h2>Add a movie</h2><p>Add authorized media to your private collection.</p><form onSubmit={upload}>
      {!uploadStatus?.complete&&<fieldset disabled={uploading} className="upload-fields"><label>Movie title<input name="title" required maxLength={200}/></label><label>Description<textarea name="description" maxLength={2000} rows={2}/></label><label className={"drop-zone "+(dragging?"dragging":"")} onDragOver={e=>{e.preventDefault();if(!uploading)setDragging(true)}} onDragLeave={()=>setDragging(false)} onDrop={e=>{e.preventDefault();setDragging(false);if(!uploading)chooseFile(e.dataTransfer.files[0])}}><input type="file" accept=".mp4,.webm,.mkv,.mov" onChange={e=>chooseFile(e.target.files?.[0])}/>{uploadFile?<><FileVideo size={27}/><strong>{uploadFile.name}</strong><small>{fileSize(uploadFile.size)} · Click to replace</small></>:<><Upload size={27}/><strong>Drop your movie here</strong><small>or click to choose · MP4, WebM, MKV, MOV</small></>}</label><label className="check"><input type="checkbox" name="rights_confirmed" value="true" required/> I have permission to share this media.</label></fieldset>}
