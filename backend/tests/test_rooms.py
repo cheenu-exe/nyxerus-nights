@@ -31,6 +31,9 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
         assert client.get("/api/movies").status_code==401
         r=client.post("/api/rooms",headers=headers("host"),json={"movie_id":movie_id,"password":"test"})
         assert r.status_code==201,r.text
+        assert client.get("/api/rooms",headers=headers("host")).status_code==200
+        profile=client.patch("/api/auth/profile",headers=headers("host"),json={"username":"Cinema Host"})
+        assert profile.status_code==200 and profile.json()["username"]=="Cinema Host"
         code=r.json()["code"]
         assert client.get("/api/rooms/"+code,headers=headers("viewer")).status_code==403
         assert client.post("/api/media/"+movie_id+"/authorize",headers=headers("viewer"),json={"room_code":code}).status_code==403

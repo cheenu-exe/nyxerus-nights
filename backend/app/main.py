@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import secrets
 import time
+import threading
 from collections import defaultdict
 from datetime import timedelta
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
@@ -18,11 +19,26 @@ from .media import upload, public_movie, signed_url, client
 from .sync import transition, snapshot
 
 app = FastAPI(title="Nyxerus Nights")
-app.add_middleware(CORSMiddleware,allow_origins=[settings().frontend_origin],allow_methods=["GET","POST","DELETE"],allow_headers=["Authorization","Content-Type"])
+app.add_middleware(CORSMiddleware,allow_origins=[settings().frontend_origin],allow_methods=["GET","POST","DELETE","PATCH"],allow_headers=["Authorization","Content-Type"])
 connections = defaultdict(dict)
 locks = defaultdict(asyncio.Lock)
 buffering = defaultdict(set)
 group_paused = set()
+join_attempts = {}
+rate_lock = threading.Lock()
+
+def limit(key, count, window):
+    at=time.monotonic()
+    with rate_lock:
+        for k, times in list(join_attempts.items()):
+            if not times or at-times[-1]>300: join_attempts.pop(k,None)
+        times=[t for t in join_attempts.get(key,[]) if at-t<window]
+        if len(times)>=count: raise HTTPException(429,'Too many requests. Try again shortly.')
+        join_attempts[key]=times+[at]
+
+
+class ProfileUpdate(BaseModel):
+    username: str=Field(min_length=1,max_length=80)
 
 class CreateRoom(BaseModel):
     movie_id: str
@@ -68,6 +84,24 @@ def ready(s:DBSession=Depends(db)):
 def me(user:User=Depends(current_user)):
     return {"id":user.id,"username":user.username,"email":user.email,"admin":is_admin(user)}
 
+@app.patch("/api/auth/profile")
+def profile(body:ProfileUpdate,user:User=Depends(current_user),s:DBSession=Depends(db)):
+    if not body.username.strip(): raise HTTPException(422,"Username cannot be empty")
+    user.username=body.username.strip();s.commit()
+    return {"id":user.id,"username":user.username,"email":user.email,"admin":is_admin(user)}
+
+@app.get("/api/admin/storage")
+def storage_usage(user:User=Depends(require_admin),s:DBSession=Depends(db)):
+    movies=s.scalars(select(Movie)).all()
+    return {"movie_count":len(movies),"total_bytes":sum(m.file_size for m in movies)}
+
+@app.get("/api/rooms")
+def my_rooms(user:User=Depends(current_user),s:DBSession=Depends(db)):
+    rooms=s.scalars(select(Room).join(Participant,Participant.room_id==Room.id).where(
+        Participant.user_id==user.id,Room.status=="open",Room.expires_at>now()).order_by(Room.created_at.desc())).all()
+    return [{"code":r.room_code,"title":s.get(Movie,r.movie_id).title,"host":r.host_id==user.id,
+        "created_at":r.created_at.isoformat()} for r in rooms]
+
 @app.get("/api/rooms/{code}/voice-config")
 def voice_config(code:str,user:User=Depends(current_user),s:DBSession=Depends(db)):
     room=get_room(s,code);member(s,room,user.id)
@@ -112,6 +146,7 @@ def delete_movie(movie_id:str,user:User=Depends(require_admin),s:DBSession=Depen
 
 @app.post("/api/rooms",status_code=201)
 def create_room(body:CreateRoom,user:User=Depends(current_user),s:DBSession=Depends(db)):
+    limit(("create",user.id),10,60)
     if not s.get(Movie,body.movie_id): raise HTTPException(404,"Movie not found")
     room=Room(room_code=secrets.token_hex(6).upper(),host_id=user.id,movie_id=body.movie_id,
               password_hash=hash_password(body.password) if body.password else None,expires_at=now()+timedelta(hours=24))
@@ -128,6 +163,7 @@ def get_room_info(code:str,user:User=Depends(current_user),s:DBSession=Depends(d
 
 @app.post("/api/rooms/{code}/join")
 def join(code:str,body:JoinRoom,user:User=Depends(current_user),s:DBSession=Depends(db)):
+    limit(("join",user.id),15,60)
     room=get_room(s,code)
     existing=s.scalar(select(Participant).where(Participant.room_id==room.id,Participant.user_id==user.id))
     if existing is None:
@@ -246,4 +282,9 @@ async def room_socket(ws:WebSocket,code:str):
             connections[room_id].pop(user_id,None);buffering[room_id].discard(user_id)
             with Session() as s:
                 room=s.get(Room,room_id)
-                if room and room.status=="open": await push_room(s,room)
+                if room and room.status=="open":
+                    if room_id in group_paused and not buffering[room_id]:
+                        state=s.get(State,room_id);movie=s.get(Movie,room.movie_id)
+                        transition(state,"PLAY",time.time()+0.2,movie.duration)
+                        group_paused.discard(room_id);s.commit()
+                    await push_room(s,room)

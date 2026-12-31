@@ -31,6 +31,9 @@ def upsert_user(s: Session, identity: dict) -> User:
         user = User(id=identity["id"], email=identity["email"], username=str(metadata.get("username") or identity["email"].split("@")[0])[:80])
         s.add(user)
         s.commit()
+    elif user.email != identity["email"]:
+        user.email = identity["email"]
+        s.commit()
     return user
 
 def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer), s: Session = Depends(db)):
