@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, delete, text
 from sqlalchemy.orm import Session as DBSession
 from .config import settings
-from .db import db, Session, User, Movie, Room, Participant, State, Message, now
+from .db import db, Session, User, Movie, Room, Participant, RoomInvite, State, Message, now
 from .security import current_user, require_admin, verify_token, upsert_user, hash_password, check_password, is_admin
 from .media import upload, public_movie, signed_url, client
 from .sync import transition, snapshot
@@ -45,12 +45,17 @@ class CreateRoom(BaseModel):
     password: str = Field(default="", max_length=100)
 class JoinRoom(BaseModel):
     password: str = Field(default="", max_length=100)
+    invite_token: str = Field(default="", max_length=128)
+
+class InviteRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+
 class Authorize(BaseModel):
     room_code: str
 
 def get_room(s, code):
     room=s.scalar(select(Room).where(Room.room_code==code.upper(),Room.status=="open",Room.expires_at>now()))
-    if not room:
+    if not room or not is_admin(s.get(User,room.host_id)):
         raise HTTPException(404,"Room not found or expired")
     return room
 
@@ -99,8 +104,8 @@ def storage_usage(user:User=Depends(require_admin),s:DBSession=Depends(db)):
 def my_rooms(user:User=Depends(current_user),s:DBSession=Depends(db)):
     rooms=s.scalars(select(Room).join(Participant,Participant.room_id==Room.id).where(
         Participant.user_id==user.id,Room.status=="open",Room.expires_at>now()).order_by(Room.created_at.desc())).all()
-    return [{"code":r.room_code,"title":s.get(Movie,r.movie_id).title,"host":r.host_id==user.id,
-        "created_at":r.created_at.isoformat()} for r in rooms]
+    return [{"code":r.room_code,"title":s.get(Movie,r.movie_id).title,"host":r.host_id==user.id and is_admin(user),
+        "created_at":r.created_at.isoformat()} for r in rooms if is_admin(s.get(User,r.host_id))]
 
 @app.get("/api/rooms/{code}/voice-config")
 def voice_config(code:str,user:User=Depends(current_user),s:DBSession=Depends(db)):
@@ -114,11 +119,11 @@ def voice_config(code:str,user:User=Depends(current_user),s:DBSession=Depends(db
     return {"iceServers":servers}
 
 @app.get("/api/movies")
-def movies(user:User=Depends(current_user),s:DBSession=Depends(db)):
+def movies(user:User=Depends(require_admin),s:DBSession=Depends(db)):
     return [public_movie(m) for m in s.scalars(select(Movie).order_by(Movie.created_at.desc()))]
 
 @app.get("/api/movies/{movie_id}")
-def movie(movie_id:str,user:User=Depends(current_user),s:DBSession=Depends(db)):
+def movie(movie_id:str,user:User=Depends(require_admin),s:DBSession=Depends(db)):
     m=s.get(Movie,movie_id)
     if not m: raise HTTPException(404,"Movie not found")
     return public_movie(m)
@@ -145,7 +150,7 @@ def delete_movie(movie_id:str,user:User=Depends(require_admin),s:DBSession=Depen
     return {"deleted":True}
 
 @app.post("/api/rooms",status_code=201)
-def create_room(body:CreateRoom,user:User=Depends(current_user),s:DBSession=Depends(db)):
+def create_room(body:CreateRoom,user:User=Depends(require_admin),s:DBSession=Depends(db)):
     limit(("create",user.id),10,60)
     if not s.get(Movie,body.movie_id): raise HTTPException(404,"Movie not found")
     room=Room(room_code=secrets.token_hex(6).upper(),host_id=user.id,movie_id=body.movie_id,
@@ -167,15 +172,29 @@ def join(code:str,body:JoinRoom,user:User=Depends(current_user),s:DBSession=Depe
     room=get_room(s,code)
     existing=s.scalar(select(Participant).where(Participant.room_id==room.id,Participant.user_id==user.id))
     if existing is None:
+        # A room code or a forwarded link alone is not sufficient to join.
+        token_hash=hashlib.sha256(body.invite_token.encode()).hexdigest()
+        invitation=s.scalar(select(RoomInvite).where(RoomInvite.token_hash==token_hash,RoomInvite.room_id==room.id).with_for_update())
+        if not user.email_verified or not invitation or invitation.used or invitation.email!=user.email.strip().lower():
+            raise HTTPException(403,"A valid invitation for your verified email is required")
         if room.password_hash and not check_password(body.password,room.password_hash): raise HTTPException(403,"Incorrect room password")
         if len(s.scalars(select(Participant).where(Participant.room_id==room.id)).all())>=8: raise HTTPException(409,"Room is full")
+        invitation.used=True
         s.add(Participant(room_id=room.id,user_id=user.id));s.commit()
     return room_payload(s,room)
 
 @app.post("/api/rooms/{code}/invite")
-def invite(code:str,user:User=Depends(current_user),s:DBSession=Depends(db)):
-    room=get_room(s,code);member(s,room,user.id)
-    return {"url":settings().frontend_origin+"/?room="+room.room_code}
+def invite(code:str,body:InviteRequest,user:User=Depends(require_admin),s:DBSession=Depends(db)):
+    room=get_room(s,code)
+    if room.host_id!=user.id: raise HTTPException(403,"Room host required")
+    limit(("invite",user.id),30,60)
+    email=body.email.strip().lower()
+    if email.count("@")!=1 or not all(email.split("@")) or any(c.isspace() for c in email):
+        raise HTTPException(422,"Enter a valid email address")
+    token=secrets.token_urlsafe(32)
+    s.add(RoomInvite(token_hash=hashlib.sha256(token.encode()).hexdigest(),room_id=room.id,email=email))
+    s.commit()
+    return {"url":settings().frontend_origin+"/?room="+room.room_code+"&invite="+token}
 
 @app.post("/api/media/{movie_id}/authorize")
 def authorize(movie_id:str,body:Authorize,user:User=Depends(current_user),s:DBSession=Depends(db)):
@@ -184,7 +203,7 @@ def authorize(movie_id:str,body:Authorize,user:User=Depends(current_user),s:DBSe
     return {"url":signed_url(s.get(Movie,movie_id)),"expires_in":settings().signed_url_seconds}
 
 @app.get("/api/media/{movie_id}/metadata")
-def metadata(movie_id:str,user:User=Depends(current_user),s:DBSession=Depends(db)):
+def metadata(movie_id:str,user:User=Depends(require_admin),s:DBSession=Depends(db)):
     return movie(movie_id,user,s)
 
 async def broadcast(room_id,event):
@@ -215,16 +234,17 @@ async def room_socket(ws:WebSocket,code:str):
             event=await asyncio.wait_for(ws.receive_json(),timeout=90)
             kind=event.get("type")
             at=time.time()
-            if at-last<0.04: continue
+            if at-last<0.04 and kind not in {"LEAVE","CLOSE"}: continue
             last=at
             async with locks[room_id]:
                 with Session() as s:
                     room=get_room(s,code);p=member(s,room,user_id);p.last_seen_at=now()
+                    host=room.host_id==user_id and is_admin(s.get(User,user_id))
                     state=s.get(State,room_id);movie=s.get(Movie,room.movie_id)
                     if kind=="PING":
                         await ws.send_json({"type":"PONG","timestamp":at,"nonce":event.get("nonce"),"state":snapshot(state)})
                     elif kind in {"PLAY","PAUSE","SEEK","ENDED"}:
-                        if room.host_id!=user_id or event.get("revision")!=state.revision:
+                        if not host or event.get("revision")!=state.revision:
                             await ws.send_json({"type":"SYNC","state":snapshot(state)});continue
                         if kind in {"PLAY","PAUSE"}: group_paused.discard(room_id)
                         try: transition(state,kind,at+0.2 if kind=="PLAY" else at,movie.duration,event.get("position"))
@@ -249,26 +269,28 @@ async def room_socket(ws:WebSocket,code:str):
                         data=event.get("data")
                         if receiver and isinstance(data,dict) and len(str(data))<30000:
                             await receiver.send_json({"type":"SIGNAL","from":user_id,"data":data})
-                    elif kind=="GROUP_WAIT" and room.host_id==user_id:
+                    elif kind=="GROUP_WAIT" and host:
                         room.group_wait=bool(event.get("enabled"));s.commit();await push_room(s,room)
-                    elif kind in {"TRANSFER","REMOVE"} and room.host_id==user_id:
+                    elif kind=="TRANSFER":
+                        await ws.send_json({"type":"ERROR","message":"Host transfer is disabled. Only administrators can host."})
+                    elif kind=="REMOVE" and host:
                         target=event.get("user_id")
                         if target!=user_id:
                             target_member=member(s,room,target)
-                            if kind=="TRANSFER":
-                                p.role="viewer";target_member.role="host";room.host_id=target
-                            else:
-                                s.delete(target_member);peer=connections[room_id].pop(target,None);buffering[room_id].discard(target)
-                                if peer:await peer.close(code=1008)
+                            target_user=s.get(User,target)
+                            s.execute(delete(RoomInvite).where(RoomInvite.room_id==room.id,RoomInvite.email==target_user.email.strip().lower()))
+                            s.delete(target_member);peer=connections[room_id].pop(target,None);buffering[room_id].discard(target)
+                            if peer:await peer.close(code=1008)
                             s.commit();await push_room(s,room)
                     elif kind=="LEAVE":
                         s.delete(p)
-                        if room.host_id==user_id:
-                            successor=s.scalar(select(Participant).where(Participant.room_id==room_id,Participant.user_id!=user_id).order_by(Participant.joined_at))
-                            if successor: successor.role="host";room.host_id=successor.user_id
-                            else: room.status="closed"
-                        s.commit();break
-                    elif kind=="CLOSE" and room.host_id==user_id:
+                        if host:
+                            room.status="closed";s.commit()
+                            await broadcast(room_id,{"type":"CLOSED"})
+                            for peer in list(connections[room_id].values()): await peer.close(code=1000)
+                        else: s.commit()
+                        break
+                    elif kind=="CLOSE" and host:
                         room.status="closed";s.commit()
                         await broadcast(room_id,{"type":"CLOSED"})
                         for peer in list(connections[room_id].values()): await peer.close(code=1000)

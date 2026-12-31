@@ -25,14 +25,16 @@ def verify_token(token: str) -> dict:
     return identity
 
 def upsert_user(s: Session, identity: dict) -> User:
+    verified = bool(identity.get("email_confirmed_at"))
     user = s.get(User, identity["id"])
     if user is None:
         metadata = identity.get("user_metadata") or {}
-        user = User(id=identity["id"], email=identity["email"], username=str(metadata.get("username") or identity["email"].split("@")[0])[:80])
+        user = User(id=identity["id"], email=identity["email"], email_verified=verified, username=str(metadata.get("username") or identity["email"].split("@")[0])[:80])
         s.add(user)
         s.commit()
-    elif user.email != identity["email"]:
+    elif user.email != identity["email"] or user.email_verified != verified:
         user.email = identity["email"]
+        user.email_verified = verified
         s.commit()
     return user
 
@@ -41,8 +43,8 @@ def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bear
         raise HTTPException(401, "Sign in required")
     return upsert_user(s, verify_token(credentials.credentials))
 
-def is_admin(user: User):
-    return user.email.lower() in {e.strip().lower() for e in settings().admin_emails.split(",") if e.strip()}
+def is_admin(user: User | None):
+    return bool(user and user.email_verified and user.email.strip().lower() in {e.strip().lower() for e in settings().admin_emails.split(",") if e.strip()})
 
 def require_admin(user: User = Depends(current_user)):
     if not is_admin(user):

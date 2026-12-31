@@ -7,6 +7,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///" + (Path(tempfile.gettempdir()
 os.environ.setdefault("SUPABASE_URL","https://test.invalid")
 os.environ.setdefault("SUPABASE_PUBLISHABLE_KEY","test-key")
 os.environ.setdefault("FRONTEND_ORIGIN","http://localhost:3000")
+os.environ["ADMIN_EMAILS"]="host@example.test"
 
 from fastapi.testclient import TestClient
 from app import main, security
@@ -17,7 +18,9 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
     # not live Supabase or real video playback.
     Base.metadata.create_all(engine)
     def fake_identity(token):
-        return {"id": token,"email":token+"@example.test","user_metadata":{"username":token}}
+        return {"id": token,"email":"host@example.test" if token=="unverified" else token+"@example.test",
+                "email_confirmed_at":None if token=="unverified" else "2026-01-01T00:00:00Z",
+                "user_metadata":{"username":token,"admin":True}}
     monkeypatch.setattr(main,"verify_token",fake_identity)
     monkeypatch.setattr(security,"verify_token",fake_identity)
     monkeypatch.setattr(main,"signed_url",lambda movie:"https://example.invalid/authorized-object")
@@ -29,6 +32,16 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
     headers=lambda token: {"Authorization":"Bearer "+token}
     with TestClient(main.app) as client:
         assert client.get("/api/movies").status_code==401
+        assert client.get("/api/auth/me",headers=headers("viewer")).json()["admin"] is False
+        assert client.get("/api/auth/me",headers=headers("unverified")).json()["admin"] is False
+        assert client.get("/api/auth/me",headers=headers("host")).json()["admin"] is True
+        assert client.post("/api/rooms",headers=headers("viewer"),json={"movie_id":movie_id}).status_code==403
+        assert client.post("/api/rooms",headers=headers("unverified"),json={"movie_id":movie_id}).status_code==403
+        assert client.get("/api/movies",headers=headers("viewer")).status_code==403
+        assert client.get("/api/movies/"+movie_id,headers=headers("viewer")).status_code==403
+        assert client.get("/api/media/"+movie_id+"/metadata",headers=headers("viewer")).status_code==403
+        assert client.delete("/api/movies/"+movie_id,headers=headers("viewer")).status_code==403
+        assert client.post("/api/movies/upload",headers=headers("viewer"),files={"file":("test.mp4",b"test","video/mp4")},data={"title":"test","rights_confirmed":"true"}).status_code==403
         r=client.post("/api/rooms",headers=headers("host"),json={"movie_id":movie_id,"password":"test"})
         assert r.status_code==201,r.text
         assert client.get("/api/rooms",headers=headers("host")).status_code==200
@@ -39,8 +52,18 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
         assert client.post("/api/media/"+movie_id+"/authorize",headers=headers("viewer"),json={"room_code":code}).status_code==403
         assert client.post("/api/media/"+movie_id+"/authorize",headers=headers("host"),json={"room_code":code}).json()["url"]=="https://example.invalid/authorized-object"
         assert client.post("/api/rooms/"+code+"/join",headers=headers("viewer"),json={"password":"wrong"}).status_code==403
+        invite_route="/api/rooms/"+code+"/invite"
+        assert client.post(invite_route,headers=headers("viewer"),json={"email":"third@example.test"}).status_code==403
+        assert client.post("/api/rooms/"+code+"/join",headers=headers("viewer"),json={"password":"test"}).status_code==403
+        from urllib.parse import urlparse, parse_qs
         for viewer in ["viewer","third"]:
-            assert client.post("/api/rooms/"+code+"/join",headers=headers(viewer),json={"password":"test"}).status_code==200
+            invitation=client.post(invite_route,headers=headers("host"),json={"email":viewer+"@example.test"})
+            assert invitation.status_code==200,invitation.text
+            token=parse_qs(urlparse(invitation.json()["url"]).query)["invite"][0]
+            assert client.post("/api/rooms/"+code+"/join",headers=headers("outsider"),json={"password":"test","invite_token":token}).status_code==403
+            assert client.post("/api/rooms/"+code+"/join",headers=headers(viewer),json={"password":"wrong","invite_token":token}).status_code==403
+            assert client.post("/api/rooms/"+code+"/join",headers=headers(viewer),json={"password":"test","invite_token":token}).status_code==200
+        assert client.post(invite_route,headers=headers("viewer"),json={"email":"third@example.test"}).status_code==403
         route="/ws/rooms/"+code
         origin={"Origin":"http://localhost:3000"}
         with client.websocket_connect(route,headers=origin) as h:
@@ -50,6 +73,9 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
                 with client.websocket_connect(route,headers=origin) as t:
                     t.send_json({"token":"third"})
                     t.receive_json();h.receive_json();v.receive_json()
+                    h.send_json({"type":"TRANSFER","user_id":"viewer"})
+                    assert h.receive_json()["type"]=="ERROR"
+                    time.sleep(.05)
                     h.send_json({"type":"PLAY","revision":0})
                     states=[ws.receive_json()["state"] for ws in [h,v,t]]
                     assert all(state==states[0] for state in states)
@@ -60,3 +86,9 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
                     events=[ws.receive_json()["room"] for ws in [h,v,t]]
                     assert all(r["state"]["status"]=="playing" for r in events)
                     assert all(any(p["id"]=="third" and p["buffering"] for p in r["participants"]) for r in events)
+
+                    time.sleep(.05)
+                    h.send_json({"type":"LEAVE"})
+                    for ws in [h,v,t]:
+                        assert ws.receive_json()["type"]=="CLOSED"
+        assert client.get("/api/rooms/"+code,headers=headers("viewer")).status_code==404
