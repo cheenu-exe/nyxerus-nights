@@ -1,0 +1,63 @@
+"use client";
+import {useEffect,useRef,useState,useCallback} from "react";
+import {Orbit,ArrowLeft,Users,MessageCircle,Mic,MicOff,Play,Pause,Maximize,Copy,Volume2,Settings2,Send,Wifi,Film} from "lucide-react";
+import {api,socketUrl} from "../lib/api";
+import {Room,User,Playback,Message,formatTime} from "../lib/types";
+
+type Signal={description?:RTCSessionDescriptionInit;candidate?:RTCIceCandidateInit;ready?:boolean;leave?:boolean};
+export default function WatchRoom({initial,token,user,onExit}:{initial:Room;token:string;user:User;onExit:()=>void}){
+const [room,setRoom]=useState(initial),[state,setState]=useState(initial.state),[status,setStatus]=useState("Connecting"),[source,setSource]=useState(""),[error,setError]=useState(""),[time,setTime]=useState(0),[chat,setChat]=useState(""),[volume,setVolume]=useState(1),[voice,setVoice]=useState(false),[muted,setMuted]=useState(false),[notice,setNotice]=useState("");
+const video=useRef<HTMLVideoElement>(null),socket=useRef<WebSocket|null>(null),current=useRef(initial.state),clock=useRef(0),roomRef=useRef(initial),stream=useRef<MediaStream|null>(null),peers=useRef(new Map<string,RTCPeerConnection>()),audio=useRef(new Map<string,HTMLAudioElement>()),pending=useRef(new Map<string,RTCIceCandidateInit[]>()),manualExit=useRef(false),pings=useRef(new Map<string,number>());
+const host=room.host_id===user.id;
+const iceConfig=useRef<RTCIceServer[]>([{urls:"stun:stun.l.google.com:19302"}]);
+const emit=useCallback((event:object)=>{if(socket.current?.readyState===WebSocket.OPEN)socket.current.send(JSON.stringify(event));},[]);
+const sync=useCallback((next:Playback)=>{if(next.revision<current.current.revision)return;current.current=next;setState(next);},[]);
+function clearPeer(id:string){peers.current.get(id)?.close();peers.current.delete(id);audio.current.get(id)?.remove();audio.current.delete(id);pending.current.delete(id)}
+function stopVoice(){for(const peer of [...peers.current.keys()]){emit({type:"SIGNAL",to:peer,data:{leave:true}});clearPeer(peer)}stream.current?.getTracks().forEach(t=>t.stop());stream.current=null;setVoice(false);setMuted(false)}
+function peer(id:string){const existing=peers.current.get(id);if(existing)return existing;const pc=new RTCPeerConnection({iceServers:iceConfig.current});peers.current.set(id,pc);
+stream.current?.getTracks().forEach(track=>pc.addTrack(track,stream.current!));
+pc.onicecandidate=e=>{if(e.candidate)emit({type:"SIGNAL",to:id,data:{candidate:e.candidate.toJSON()}})};
+pc.ontrack=e=>{let element=audio.current.get(id);if(!element){element=document.createElement("audio");element.autoplay=true;document.body.appendChild(element);audio.current.set(id,element)}element.srcObject=e.streams[0]||new MediaStream([e.track]);element.play().catch(()=>setNotice("Click to enable voice playback."))};
+return pc;}
+async function handleSignal(id:string,data:Signal){if(data.leave){clearPeer(id);return}if(!stream.current)return;
+try{const pc=peer(id);
+if(data.ready){if(user.id<id&&pc.signalingState==="stable"&&!pc.localDescription){const offer=await pc.createOffer();await pc.setLocalDescription(offer);emit({type:"SIGNAL",to:id,data:{description:pc.localDescription}})}else if(user.id>id&&!pc.localDescription)emit({type:"SIGNAL",to:id,data:{ready:true}})}
+if(data.description){await pc.setRemoteDescription(data.description);for(const c of pending.current.get(id)||[])await pc.addIceCandidate(c);pending.current.delete(id);if(data.description.type==="offer"){await pc.setLocalDescription(await pc.createAnswer());emit({type:"SIGNAL",to:id,data:{description:pc.localDescription}})}}
+if(data.candidate){if(pc.remoteDescription)await pc.addIceCandidate(data.candidate);else pending.current.set(id,[...(pending.current.get(id)||[]),data.candidate])}
+}catch{setNotice("A voice peer could not connect. Check network or TURN configuration.")}}
+async function enableVoice(){if(stream.current){stopVoice();return}try{const config=await api<{iceServers:RTCIceServer[]}>("/api/rooms/"+initial.code+"/voice-config",token);iceConfig.current=config.iceServers;stream.current=await navigator.mediaDevices.getUserMedia({audio:true});setVoice(true);for(const p of roomRef.current.participants.filter(p=>p.online&&p.id!==user.id))emit({type:"SIGNAL",to:p.id,data:{ready:true}})}catch{setError("Microphone unavailable or permission denied.")}}
+useEffect(()=>{let stopped=false,attempt=0,timer:ReturnType<typeof setTimeout>,ping:ReturnType<typeof setInterval>;manualExit.current=false;
+function connect(){if(stopped)return;setStatus("Connecting");const ws=new WebSocket(socketUrl(initial.code));socket.current=ws;
+ws.onopen=()=>{ws.send(JSON.stringify({token}));setStatus("Authenticating")};
+ws.onmessage=e=>{const data=JSON.parse(e.data);if(data.type==="ROOM"){attempt=0;setStatus("Connected");const roomData:Room=data.room;roomRef.current=roomData;setRoom(roomData);sync(roomData.state);if(stream.current)for(const p of roomData.participants.filter(p=>p.online&&p.id!==user.id&&!peers.current.has(p.id)))emit({type:"SIGNAL",to:p.id,data:{ready:true}});for(const id of peers.current.keys())if(!roomData.participants.some(p=>p.id===id&&p.online))clearPeer(id)}
+else if(data.type==="SYNC")sync(data.state);
+else if(data.type==="PONG"){const sent=pings.current.get(data.nonce);if(sent!==undefined){clock.current=data.timestamp-(sent+Date.now()/1000)/2;pings.current.delete(data.nonce)}sync(data.state)}
+else if(data.type==="CHAT"){const m:Message=data.message;setRoom(r=>({...r,messages:[...r.messages,m]}))}
+else if(data.type==="SIGNAL")void handleSignal(data.from,data.data);
+else if(data.type==="ERROR")setError(data.message);
+else if(data.type==="CLOSED"){manualExit.current=true;onExit()}};
+ping=setInterval(()=>{const nonce=String(Date.now());pings.current.set(nonce,Date.now()/1000);emit({type:"PING",nonce,position:video.current?.currentTime})},2500);
+ws.onclose=e=>{clearInterval(ping);pings.current.clear();if(stopped||manualExit.current)return;if(e.code===1008){setStatus("Access denied");setError("Room session expired or access was removed.");return;}setStatus("Reconnecting");timer=setTimeout(connect,Math.min(15000,500*2**attempt++))};ws.onerror=()=>setStatus("Connection interrupted");
+}
+connect();return()=>{stopped=true;clearTimeout(timer);clearInterval(ping);socket.current?.close();stopVoice()};
+},[initial.code,token,emit,sync]);
+const refresh=useCallback(async()=>{const data=await api<{url:string;expires_in:number}>("/api/media/"+initial.movie.id+"/authorize",token,{method:"POST",body:JSON.stringify({room_code:initial.code})});setSource(data.url);setError("");return data.expires_in;},[token,initial.code,initial.movie.id]);
+useEffect(()=>{let timer:ReturnType<typeof setTimeout>;let active=true;async function load(){try{const expiry=await refresh();if(active)timer=setTimeout(load,Math.max(60,expiry-60)*1000)}catch(e){if(active)setError(e instanceof Error?e.message:"Media unavailable")}}void load();return()=>{active=false;clearTimeout(timer)}},[refresh]);
+useEffect(()=>{const id=setInterval(()=>{const el=video.current;if(!el||el.readyState<2)return;const s=current.current;const expected=Math.min(el.duration||roomRef.current.movie.duration,Math.max(0,s.position+(s.status==="playing"?Math.max(0,Date.now()/1000+clock.current-s.timestamp)*s.rate:0)));const diff=expected-el.currentTime;
+if(Math.abs(diff)>0.9||s.status==="paused"&&Math.abs(diff)>0.1){el.currentTime=expected;el.playbackRate=1}else el.playbackRate=s.status==="playing"?Math.max(.95,Math.min(1.05,1+diff*.15)):1;
+if(s.status==="playing"&&el.paused&&Date.now()/1000+clock.current>=s.timestamp)el.play().catch(()=>{setNotice("Press Enable playback to allow synchronized playback.")});
+else if(s.status==="paused"&&!el.paused)el.pause();setTime(el.currentTime);
+},250);return()=>clearInterval(id)},[]);
+function command(type:string,position?:number){if(host)emit({type,position,revision:current.current.revision})}
+function leave(){manualExit.current=true;emit({type:"LEAVE"});stopVoice();onExit()}
+return <div className="watch-shell"><header><a className="brand" onClick={leave}><Orbit size={28}/><span>NYXERUS<small>NIGHTS</small></span></a><span className="connection"><Wifi size={16}/>{status}</span><button className="ghost" onClick={leave}><ArrowLeft size={16}/> Leave</button></header>
+{error&&<div className="alert" role="alert">{error}<button className="ghost" onClick={()=>refresh().catch(e=>setError(e.message))}>Retry media</button></div>}{notice&&<div className="notice">{notice}</div>}
+<main className="watch-layout"><section className="theater"><div className="cinema-heading"><div><span className="eyebrow">ROOM {room.code}</span><h1>{room.movie.title}</h1></div><button className="ghost" onClick={async()=>{try{await navigator.clipboard.writeText(location.origin+"/?room="+room.code);setNotice("Invitation copied.")}catch{setNotice("Room code: "+room.code)}}}><Copy size={16}/> Invite</button></div>
+<div className="video-wrap"><video ref={video} src={source||undefined} playsInline preload="metadata" onWaiting={()=>emit({type:"BUFFERING"})} onCanPlay={()=>emit({type:"READY"})} onEnded={()=>command("ENDED")} onError={()=>setError("Browser could not play this file. Check its codec, network or signed URL.")}/>
+{!source&&<div className="video-empty"><Film size={42}/><p>Preparing private media…</p></div>}</div>
+<div className="controls"><input aria-label="Playback timeline" type="range" min={0} max={room.movie.duration} step={0.1} value={time} disabled={!host} onChange={e=>command("SEEK",Number(e.target.value))}/><div className="control-row"><button className="icon-button" disabled={!host} aria-label={state.status==="playing"?"Pause":"Play"} onClick={()=>command(state.status==="playing"?"PAUSE":"PLAY")}>{state.status==="playing"?<Pause/>:<Play/>}</button><span>{formatTime(time)} / {formatTime(room.movie.duration)}</span><button className="ghost" onClick={()=>video.current?.play().catch(()=>setError("Playback unavailable"))}>Enable playback</button><div className="volume"><Volume2 size={18}/><input aria-label="Volume" type="range" min={0} max={1} step={0.01} value={volume} onChange={e=>{setVolume(Number(e.target.value));if(video.current)video.current.volume=Number(e.target.value)}}/></div><button className="icon-button" aria-label="Fullscreen" onClick={()=>video.current?.parentElement?.requestFullscreen()}><Maximize size={19}/></button></div></div>
+<div className="details"><span>{room.movie.resolution}</span><span>{room.movie.video_codec.toUpperCase()}</span><span>{room.movie.audio_codec}</span><span>{host?"You control playback":"Host controls playback"}</span></div>
+<div className="voicebar"><button className="ghost" onClick={enableVoice}>{voice?<Mic/>:<MicOff/>}{voice?"Leave voice":"Join voice"}</button>{voice&&<button className="ghost" onClick={()=>{stream.current?.getAudioTracks().forEach(t=>t.enabled=muted);setMuted(!muted)}}>{muted?"Unmute":"Mute"}</button>}{host&&<label className="check"><input type="checkbox" checked={room.group_wait} onChange={e=>emit({type:"GROUP_WAIT",enabled:e.target.checked})}/> Wait for buffering viewers</label>}{host&&<button className="ghost" onClick={()=>emit({type:"CLOSE"})}>Close room</button>}</div></section>
+<aside className="side"><section className="participants panel"><h2><Users size={20}/> Participants <small>{room.participants.filter(p=>p.online).length} online</small></h2>{room.participants.map(p=><div className="person" key={p.id}><div className="avatar">{p.username[0]?.toUpperCase()}</div><div><strong>{p.username}</strong><small>{p.id===room.host_id?"Host · ":""}{p.buffering?"Buffering":p.online?"Online":"Offline"}</small></div>{host&&p.id!==user.id&&<div><button className="tiny" onClick={()=>emit({type:"TRANSFER",user_id:p.id})}>Host</button><button className="tiny" onClick={()=>emit({type:"REMOVE",user_id:p.id})}>Remove</button></div>}</div>)}</section>
+<section className="chat panel"><h2><MessageCircle size={20}/> Room chat</h2><div className="messages">{room.messages.map(m=><div key={m.id} className="message"><small>{m.username} · {new Date(m.created_at).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}</small><p>{m.text}</p></div>)}{!room.messages.length&&<p className="muted">Start the conversation.</p>}</div><form className="send" onSubmit={e=>{e.preventDefault();if(chat.trim()){emit({type:"CHAT",text:chat});setChat("")}}}><input aria-label="Message" placeholder="Message the room" maxLength={1500} value={chat} onChange={e=>setChat(e.target.value)}/><button className="icon-button" aria-label="Send message" disabled={status!=="Connected"}><Send size={18}/></button></form></section></aside></main></div>
+}

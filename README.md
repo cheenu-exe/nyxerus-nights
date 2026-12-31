@@ -1,5 +1,21 @@
 # Nyxerus Nights
 
-Private synchronized watch rooms for original, licensed, or otherwise authorized video content.
+**Different worlds. One night.**
 
-Different worlds. One night.
+Private synchronized watch rooms for original, licensed, or otherwise authorized media. A Next.js frontend, FastAPI coordinator, Supabase Auth/PostgreSQL, private Cloudflare R2 media, and WebRTC audio.
+
+## Local setup
+1. Provision a Supabase project, PostgreSQL database connection, and private R2 bucket. See [deployment](docs/deployment.md).
+2. Copy the server settings in `.env.example` into `backend/.env`; use real values. Install Python 3.12+ and FFmpeg/FFprobe.
+3. From backend: `python -m venv .venv`, activate it, `pip install -r requirements.txt`, `alembic upgrade head`, and `uvicorn app.main:app --reload --port 8000`.
+4. Copy the NEXT_PUBLIC settings to `frontend/.env.local`, then run `npm install` and `npm run dev` from frontend.
+5. Register and confirm your email. A configured administrator uploads a video that they have permission to share. Create a room and invite other authenticated users.
+
+## Checks
+- Backend: `cd backend && python -m pytest`
+- Frontend: `cd frontend && npm run typecheck && npm run build`
+- Live verification requires configured Supabase, R2, compatible original media and browsers. Never use commercial films without appropriate rights.
+- Read [architecture](docs/architecture.md) and [media delivery](docs/media-delivery.md).
+
+## Current limitations
+One backend instance is required for in-memory WebSocket presence. Rooms expire after 24 hours, with playback and chat persisted. Browser-native codecs only; no transcoding. Uploads use disk spooling and multipart R2 transfer, so large uploads are constrained by backend disk, request timeouts, and hosting limits; direct browser-to-R2 multipart upload is a future improvement. Guest playback is room-member-only; signed URLs are bearer capabilities valid until expiration. TURN needs a configured server and short-lived credentials. Production integration, latency, reliability, and actual video playback must be verified with live credentials.
