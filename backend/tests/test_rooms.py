@@ -3,7 +3,8 @@ import tempfile
 import time
 from pathlib import Path
 
-os.environ.setdefault("DATABASE_URL", "sqlite:///" + (Path(tempfile.gettempdir()) / f"nyxerus-test-{os.getpid()}.db").as_posix())
+_TEST_DB = tempfile.TemporaryDirectory(prefix="nyxerus-tests-")
+os.environ["DATABASE_URL"] = "sqlite:///" + (Path(_TEST_DB.name) / "test.db").as_posix()
 os.environ.setdefault("SUPABASE_URL","https://test.invalid")
 os.environ.setdefault("SUPABASE_PUBLISHABLE_KEY","test-key")
 os.environ.setdefault("FRONTEND_ORIGIN","http://localhost:3000")
@@ -134,3 +135,61 @@ def test_admin_upload_progress(monkeypatch):
         failed=client.post("/api/movies/upload",headers=host,files={"file":("bad.txt",b"test","text/plain")},data={"title":"Invalid","rights_confirmed":"true","upload_id":bad_id})
         assert failed.status_code==400
         assert client.get("/api/movies/uploads/"+bad_id,headers=host).json()["stage"]=="failed"
+
+
+def test_lounge_and_theater_modes(monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+    Base.metadata.create_all(engine)
+    def fake_identity(token):
+        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+    monkeypatch.setattr(main,"verify_token",fake_identity)
+    monkeypatch.setattr(security,"verify_token",fake_identity)
+    monkeypatch.setattr(main,"signed_url",lambda movie:"https://example.invalid/authorized")
+    with Session() as db:
+        movie=Movie(title="Authorized sample",description="",object_key="lounge-test-"+str(time.time()),
+            file_size=100,duration=300,resolution="1920x1080",video_codec="h264",audio_codec="aac",
+            bitrate=100,mime_type="video/mp4",sha256="0"*64)
+        db.add(movie);db.commit();movie_id=movie.id
+    host={"Authorization":"Bearer host"};viewer={"Authorization":"Bearer loungeviewer"}
+    origin={"Origin":"http://localhost:3000"}
+    with TestClient(main.app) as client:
+        assert client.post("/api/rooms",headers=viewer,json={"name":"Nope","movie_id":None}).status_code==403
+        result=client.post("/api/rooms",headers=host,json={"name":"After Hours","movie_id":None})
+        assert result.status_code==201,result.text
+        room=result.json();code=room["code"]
+        assert room["name"]=="After Hours" and room["mode"]=="lounge"
+        assert room["movie"] is None and room["state"] is None
+        assert client.post("/api/media/"+movie_id+"/authorize",headers=host,json={"room_code":code}).status_code==403
+        invitation=client.post("/api/rooms/"+code+"/invite",headers=host,json={"email":"loungeviewer@example.test"})
+        invite_token=parse_qs(urlparse(invitation.json()["url"]).query)["invite"][0]
+        assert client.post("/api/rooms/"+code+"/join",headers=viewer,json={"invite_token":invite_token}).status_code==200
+        assert client.get("/api/rooms/"+code+"/voice-config",headers=viewer).status_code==200
+        route="/ws/rooms/"+code
+        with client.websocket_connect(route,headers=origin) as h:
+            h.send_json({"token":"host"});h.receive_json()
+            with client.websocket_connect(route,headers=origin) as v:
+                v.send_json({"token":"loungeviewer"});v.receive_json();h.receive_json()
+                v.send_json({"type":"PING","nonce":"1"})
+                assert v.receive_json()["state"] is None
+                v.send_json({"type":"SET_MOVIE","movie_id":movie_id})
+                assert v.receive_json()["type"]=="ERROR"
+                h.send_json({"type":"SET_MOVIE","movie_id":movie_id})
+                for ws in (h,v):
+                    event=ws.receive_json()
+                    assert event["room"]["mode"]=="theater"
+                    assert event["room"]["state"]["status"]=="paused"
+                assert client.post("/api/media/"+movie_id+"/authorize",headers=viewer,json={"room_code":code}).status_code==200
+                time.sleep(.05);h.send_json({"type":"SET_MOVIE","movie_id":None})
+                for ws in (h,v):
+                    event=ws.receive_json()
+                    assert event["room"]["mode"]=="lounge" and event["room"]["state"] is None
+                assert client.post("/api/media/"+movie_id+"/authorize",headers=viewer,json={"room_code":code}).status_code==403
+                v.send_json({"type":"VOICE","enabled":True})
+                for ws in (h,v):
+                    event=ws.receive_json()
+                    assert any(p["id"]=="loungeviewer" and p["voice"] for p in event["room"]["participants"])
+                time.sleep(.05);v.send_json({"type":"REACTION","emoji":"✨"})
+                for ws in (h,v):
+                    assert ws.receive_json()["emoji"]=="✨"
+                h.send_json({"type":"CLOSE"})
+                for ws in (h,v): assert ws.receive_json()["type"]=="CLOSED"

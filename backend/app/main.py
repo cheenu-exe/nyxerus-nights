@@ -25,6 +25,7 @@ app.add_middleware(CORSMiddleware,allow_origins=[settings().frontend_origin],all
 connections = defaultdict(dict)
 locks = defaultdict(asyncio.Lock)
 buffering = defaultdict(set)
+voice_members = defaultdict(set)
 group_paused = set()
 join_attempts = {}
 rate_lock = threading.Lock()
@@ -43,7 +44,8 @@ class ProfileUpdate(BaseModel):
     username: str=Field(min_length=1,max_length=80)
 
 class CreateRoom(BaseModel):
-    movie_id: str
+    movie_id: str | None = None
+    name: str = Field(default="", max_length=80)
     password: str = Field(default="", max_length=100)
 class JoinRoom(BaseModel):
     password: str = Field(default="", max_length=100)
@@ -73,9 +75,12 @@ def message_payload(s,m):
 def room_payload(s,room):
     members=s.scalars(select(Participant).where(Participant.room_id==room.id)).all()
     history=s.scalars(select(Message).where(Message.room_id==room.id).order_by(Message.created_at.desc()).limit(100)).all()
-    return {"code":room.room_code,"host_id":room.host_id,"movie":public_movie(s.get(Movie,room.movie_id)),
-        "group_wait":room.group_wait,"state":snapshot(s.get(State,room.id)),
-        "participants":[{"id":p.user_id,"username":s.get(User,p.user_id).username,"online":p.user_id in connections[room.id],"buffering":p.user_id in buffering[room.id]} for p in members],
+    movie=s.get(Movie,room.movie_id) if room.movie_id else None
+    state=s.get(State,room.id) if movie else None
+    return {"code":room.room_code,"host_id":room.host_id,"name":room.name or (movie.title if movie else "Lounge"),
+        "mode":"theater" if movie else "lounge","movie":public_movie(movie) if movie else None,
+        "group_wait":room.group_wait,"state":snapshot(state) if state else None,
+        "participants":[{"id":p.user_id,"username":s.get(User,p.user_id).username,"online":p.user_id in connections[room.id],"buffering":p.user_id in buffering[room.id],"voice":p.user_id in voice_members[room.id]} for p in members],
         "messages":[message_payload(s,m) for m in reversed(history)]}
 
 @app.get("/health")
@@ -106,8 +111,15 @@ def storage_usage(user:User=Depends(require_admin),s:DBSession=Depends(db)):
 def my_rooms(user:User=Depends(current_user),s:DBSession=Depends(db)):
     rooms=s.scalars(select(Room).join(Participant,Participant.room_id==Room.id).where(
         Participant.user_id==user.id,Room.status=="open",Room.expires_at>now()).order_by(Room.created_at.desc())).all()
-    return [{"code":r.room_code,"title":s.get(Movie,r.movie_id).title,"host":r.host_id==user.id and is_admin(user),
-        "created_at":r.created_at.isoformat()} for r in rooms if is_admin(s.get(User,r.host_id))]
+    result=[]
+    for r in rooms:
+        if not is_admin(s.get(User,r.host_id)): continue
+        movie=s.get(Movie,r.movie_id) if r.movie_id else None
+        result.append({"code":r.room_code,"title":r.name or (movie.title if movie else "Lounge"),
+            "mode":"theater" if movie else "lounge","movie_title":movie.title if movie else None,
+            "poster_url":movie.poster_url if movie else None,"online_count":len(connections[r.id]),
+            "host":r.host_id==user.id and is_admin(user),"created_at":r.created_at.isoformat()})
+    return result
 
 @app.get("/api/rooms/{code}/voice-config")
 def voice_config(code:str,user:User=Depends(current_user),s:DBSession=Depends(db)):
@@ -174,12 +186,14 @@ def delete_movie(movie_id:str,user:User=Depends(require_admin),s:DBSession=Depen
 @app.post("/api/rooms",status_code=201)
 def create_room(body:CreateRoom,user:User=Depends(require_admin),s:DBSession=Depends(db)):
     limit(("create",user.id),10,60)
-    if not s.get(Movie,body.movie_id): raise HTTPException(404,"Movie not found")
-    room=Room(room_code=secrets.token_hex(6).upper(),host_id=user.id,movie_id=body.movie_id,
+    movie=s.get(Movie,body.movie_id) if body.movie_id else None
+    if body.movie_id and movie is None: raise HTTPException(404,"Movie not found")
+    name=body.name.strip() or None
+    room=Room(room_code=secrets.token_hex(6).upper(),host_id=user.id,movie_id=body.movie_id,name=name,
               password_hash=hash_password(body.password) if body.password else None,expires_at=now()+timedelta(hours=24))
     s.add(room);s.flush()
     s.add(Participant(room_id=room.id,user_id=user.id,role="host"))
-    s.add(State(room_id=room.id,movie_id=room.movie_id,server_timestamp=time.time()))
+    if movie: s.add(State(room_id=room.id,movie_id=movie.id,server_timestamp=time.time()))
     s.commit()
     return room_payload(s,room)
 
@@ -221,7 +235,7 @@ def invite(code:str,body:InviteRequest,user:User=Depends(require_admin),s:DBSess
 @app.post("/api/media/{movie_id}/authorize")
 def authorize(movie_id:str,body:Authorize,user:User=Depends(current_user),s:DBSession=Depends(db)):
     room=get_room(s,body.room_code);member(s,room,user.id)
-    if room.movie_id!=movie_id: raise HTTPException(403,"Movie not assigned to room")
+    if not room.movie_id or room.movie_id!=movie_id: raise HTTPException(403,"Movie not assigned to room")
     return {"url":signed_url(s.get(Movie,movie_id)),"expires_in":settings().signed_url_seconds}
 
 @app.get("/api/media/{movie_id}/metadata")
@@ -256,16 +270,18 @@ async def room_socket(ws:WebSocket,code:str):
             event=await asyncio.wait_for(ws.receive_json(),timeout=90)
             kind=event.get("type")
             at=time.time()
-            if at-last<0.04 and kind not in {"LEAVE","CLOSE"}: continue
-            last=at
+            if kind not in {"LEAVE","CLOSE","SIGNAL","VOICE","PING"}:
+                if at-last<0.04: continue
+                last=at
             async with locks[room_id]:
                 with Session() as s:
                     room=get_room(s,code);p=member(s,room,user_id);p.last_seen_at=now()
                     host=room.host_id==user_id and is_admin(s.get(User,user_id))
-                    state=s.get(State,room_id);movie=s.get(Movie,room.movie_id)
+                    state=s.get(State,room_id) if room.movie_id else None;movie=s.get(Movie,room.movie_id) if room.movie_id else None
                     if kind=="PING":
-                        await ws.send_json({"type":"PONG","timestamp":at,"nonce":event.get("nonce"),"state":snapshot(state)})
+                        await ws.send_json({"type":"PONG","timestamp":at,"nonce":event.get("nonce"),"state":snapshot(state) if state else None})
                     elif kind in {"PLAY","PAUSE","SEEK","ENDED"}:
+                        if not state or not movie: continue
                         if not host or event.get("revision")!=state.revision:
                             await ws.send_json({"type":"SYNC","state":snapshot(state)});continue
                         if kind in {"PLAY","PAUSE"}: group_paused.discard(room_id)
@@ -274,6 +290,7 @@ async def room_socket(ws:WebSocket,code:str):
                             await ws.send_json({"type":"ERROR","message":"Invalid playback command"});continue
                         s.commit();await broadcast(room_id,{"type":"SYNC","state":snapshot(state)})
                     elif kind in {"BUFFERING","READY"}:
+                        if not state or not movie: continue
                         if kind=="BUFFERING":buffering[room_id].add(user_id)
                         else:buffering[room_id].discard(user_id)
                         if room.group_wait and buffering[room_id] and state.playback_status=="playing":
@@ -291,8 +308,39 @@ async def room_socket(ws:WebSocket,code:str):
                         data=event.get("data")
                         if receiver and isinstance(data,dict) and len(str(data))<30000:
                             await receiver.send_json({"type":"SIGNAL","from":user_id,"data":data})
-                    elif kind=="GROUP_WAIT" and host:
-                        room.group_wait=bool(event.get("enabled"));s.commit();await push_room(s,room)
+                    elif kind=="VOICE":
+                        if isinstance(event.get("enabled"),bool) and event["enabled"]!=(user_id in voice_members[room_id]):
+                            if event["enabled"]: voice_members[room_id].add(user_id)
+                            else: voice_members[room_id].discard(user_id)
+                            await push_room(s,room)
+                    elif kind=="REACTION":
+                        emoji=event.get("emoji")
+                        if emoji in ("❤️","😂","🔥","👏","😮","✨") and at-chat_last>=0.5:
+                            chat_last=at
+                            await broadcast(room_id,{"type":"REACTION","emoji":emoji,"username":s.get(User,user_id).username})
+                    elif kind=="SET_MOVIE":
+                        if not host:
+                            await ws.send_json({"type":"ERROR","message":"Only the host can change room mode."})
+                            continue
+                        movie_id=event.get("movie_id")
+                        next_movie=s.get(Movie,movie_id) if isinstance(movie_id,str) and movie_id else None
+                        if movie_id is not None and next_movie is None:
+                            await ws.send_json({"type":"ERROR","message":"Movie not found."});continue
+                        if movie_id==room.movie_id: continue
+                        room.movie_id=next_movie.id if next_movie else None
+                        buffering[room_id].clear();group_paused.discard(room_id);room.group_wait=False
+                        if next_movie:
+                            if state:
+                                state.movie_id=next_movie.id;state.playback_position=0;state.playback_status="paused";state.playback_rate=1;state.server_timestamp=at;state.revision+=1
+                            else:
+                                s.add(State(room_id=room_id,movie_id=next_movie.id,server_timestamp=at))
+                        elif state: s.delete(state)
+                        s.commit();await push_room(s,room)
+                    elif kind=="GROUP_WAIT" and host and state and movie:
+                        room.group_wait=bool(event.get("enabled"))
+                        if not room.group_wait and room_id in group_paused:
+                            transition(state,"PLAY",at+0.2,movie.duration);group_paused.discard(room_id)
+                        s.commit();await push_room(s,room)
                     elif kind=="TRANSFER":
                         await ws.send_json({"type":"ERROR","message":"Host transfer is disabled. Only administrators can host."})
                     elif kind=="REMOVE" and host:
@@ -301,12 +349,13 @@ async def room_socket(ws:WebSocket,code:str):
                             target_member=member(s,room,target)
                             target_user=s.get(User,target)
                             s.execute(delete(RoomInvite).where(RoomInvite.room_id==room.id,RoomInvite.email==target_user.email.strip().lower()))
-                            s.delete(target_member);peer=connections[room_id].pop(target,None);buffering[room_id].discard(target)
+                            s.delete(target_member);peer=connections[room_id].pop(target,None);buffering[room_id].discard(target);voice_members[room_id].discard(target)
                             if peer:await peer.close(code=1008)
                             s.commit();await push_room(s,room)
                     elif kind=="LEAVE":
-                        s.delete(p)
+                        # Viewers retain their accepted invitation/membership when stepping out.
                         if host:
+                            s.delete(p)
                             room.status="closed";s.commit()
                             await broadcast(room_id,{"type":"CLOSED"})
                             for peer in list(connections[room_id].values()): await peer.close(code=1000)
@@ -323,12 +372,12 @@ async def room_socket(ws:WebSocket,code:str):
         except Exception: pass
     finally:
         if room_id and connections[room_id].get(user_id) is ws:
-            connections[room_id].pop(user_id,None);buffering[room_id].discard(user_id)
+            connections[room_id].pop(user_id,None);buffering[room_id].discard(user_id);voice_members[room_id].discard(user_id)
             with Session() as s:
                 room=s.get(Room,room_id)
                 if room and room.status=="open":
                     if room_id in group_paused and not buffering[room_id]:
-                        state=s.get(State,room_id);movie=s.get(Movie,room.movie_id)
-                        transition(state,"PLAY",time.time()+0.2,movie.duration)
+                        state=s.get(State,room_id) if room.movie_id else None;movie=s.get(Movie,room.movie_id) if room.movie_id else None
+                        if state and movie: transition(state,"PLAY",time.time()+0.2,movie.duration)
                         group_paused.discard(room_id);s.commit()
                     await push_room(s,room)

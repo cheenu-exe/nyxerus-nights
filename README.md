@@ -1,6 +1,6 @@
 # Nyxerus Nights
 
-**Different worlds. One night.**
+**Different worlds. Same vibe.**
 
 Private synchronized watch rooms for original, licensed, or otherwise authorized media. A Next.js frontend, FastAPI coordinator, Supabase Auth/PostgreSQL, private Cloudflare R2 media, and WebRTC audio.
 
@@ -9,7 +9,7 @@ Private synchronized watch rooms for original, licensed, or otherwise authorized
 2. Copy the server settings in `.env.example` into `backend/.env`; use real values. Install Python 3.12+ and FFmpeg/FFprobe.
 3. From backend: `python -m venv .venv`, activate it, `pip install -r requirements.txt`, `alembic upgrade head`, and `uvicorn app.main:app --reload --port 8000`.
 4. Copy the NEXT_PUBLIC settings to `frontend/.env.local`, then run `npm install` and `npm run dev` from frontend.
-5. Register and confirm your email. A configured administrator uploads a video that they have permission to share. Only the administrator may create rooms and generate recipient-specific invitation links. Viewers sign in with the invited verified email and join; they cannot browse the private library or become host. Host leave closes the room.
+5. Register and confirm your email. A configured administrator uploads a video that they have permission to share. Only the administrator may create rooms and generate recipient-specific invitation links. Viewers sign in with the invited verified email and join; they cannot browse the private library or become host. Host leave closes the room; viewers can step out and rejoin their accepted room until it closes or their membership is removed. Create a Theater room with a movie or a movie-free Lounge room with voice, text chat and reactions. The admin can switch room mode without creating another room.
 
 ## Checks
 - Backend: `cd backend && python -m pytest`

@@ -24,3 +24,6 @@ STUN-only works on some networks. For restrictive NATs configure a coturn REST-a
 - Check expired media URL recovery and rejection of room authorization for nonmembers.
 - Check chat, microphone permission, voice signaling and TURN fallback on different networks.
 - Test rejection of invalid state revisions, viewer control attempts and expired room codes.
+
+## Midnight Lounge update
+Deploy the latest Render backend first (it applies migration 0003_room_modes automatically), then redeploy Vercel. The migration adds optional room names and allows movie-free rooms without changing existing room records. Test a lounge with two invited users, switch to a selected authorized movie and back to lounge, and verify that ordinary viewers cannot switch modes. Chat and voice use the existing membership-authorized connections. The new voice presence and reactions are ephemeral.
