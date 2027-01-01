@@ -1,9 +1,10 @@
 "use client";
 
 import {useEffect,useRef,useState,useCallback} from "react";
-import {Orbit,ArrowLeft,Users,MessageCircle,Mic,MicOff,Headphones,Play,Pause,Maximize,Volume2,VolumeX,Settings2,Send,Wifi,Film,Copy,PanelRightClose,PanelRightOpen,ChevronDown,X,Sparkles,LoaderCircle,LogOut} from "lucide-react";
+import {Orbit,ArrowLeft,Users,MessageCircle,Mic,MicOff,Headphones,Play,Pause,Maximize,Volume2,VolumeX,Settings2,Send,Wifi,Film,Copy,Link2,Check,PanelRightClose,PanelRightOpen,ChevronDown,X,Sparkles,LoaderCircle,LogOut} from "lucide-react";
 import {api,socketUrl} from "../lib/api";
-import {Room,User,Movie,Playback,Message,formatTime} from "../lib/types";
+import {Room,User,Movie,Playback,Message,RoomShare,formatTime} from "../lib/types";
+import {formatRoomCode} from "../lib/rooms";
 
 type Signal={description?:RTCSessionDescriptionInit;candidate?:RTCIceCandidateInit;ready?:boolean;leave?:boolean};
 type Reaction={id:number;emoji:string;username:string};
@@ -16,6 +17,9 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
  const [sideOpen,setSideOpen]=useState(true),[sideTab,setSideTab]=useState<"chat"|"crew">("chat"),[settingsOpen,setSettingsOpen]=useState(false);
  const [modeMovie,setModeMovie]=useState(initial.movie?.id||""),[codeCopied,setCodeCopied]=useState(false),[reconnectKey,setReconnectKey]=useState(0),[leaving,setLeaving]=useState(false);
  const [reactions,setReactions]=useState<Reaction[]>([]),[playbackBlocked,setPlaybackBlocked]=useState(false);
+ const [shareOpen,setShareOpen]=useState(false),[share,setShare]=useState<RoomShare|null>(null),[shareError,setShareError]=useState(""),[shareLoading,setShareLoading]=useState(false),[linkCopied,setLinkCopied]=useState(false),[shareRetry,setShareRetry]=useState(0);
+ const [driftMs,setDriftMs]=useState<number|null>(null),[rttMs,setRttMs]=useState<number|null>(null);
+ const shareField=useRef<HTMLInputElement>(null),shareCodeField=useRef<HTMLInputElement>(null);
  const video=useRef<HTMLVideoElement>(null),stage=useRef<HTMLDivElement>(null),socket=useRef<WebSocket|null>(null),current=useRef<Playback|null>(initial.state),clock=useRef(0),roomRef=useRef(initial);
  const stream=useRef<MediaStream|null>(null),peers=useRef(new Map<string,RTCPeerConnection>()),audio=useRef(new Map<string,HTMLAudioElement>()),pending=useRef(new Map<string,RTCIceCandidateInit[]>());
  const audioContext=useRef<AudioContext|null>(null),analysers=useRef(new Map<string,{source:MediaStreamAudioSourceNode;analyser:AnalyserNode;samples:Uint8Array<ArrayBuffer>}>());
@@ -23,7 +27,7 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
  const manualExit=useRef(false),pings=useRef(new Map<string,number>()),messageEnd=useRef<HTMLDivElement>(null),exitRef=useRef(onExit),reactionId=useRef(0);
  const iceConfig=useRef<RTCIceServer[]>([{urls:"stun:stun.l.google.com:19302"}]);
  const host=user.admin&&room.host_id===user.id,movie=room.movie,movieId=movie?.id||"",connected=status==="Connected";
- const online=room.participants.filter(p=>p.online);
+ const online=room.participants.filter(p=>p.online),bufferingCount=online.filter(p=>p.buffering).length;
  useEffect(()=>{exitRef.current=onExit},[onExit]);
  const emit=useCallback((event:object)=>{if(socket.current?.readyState===WebSocket.OPEN)socket.current.send(JSON.stringify(event))},[]);
  const sync=useCallback((next:Playback|null,reset=false)=>{
@@ -87,14 +91,14 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
      if(first)setError("");
      const next:Room=data.room;const changed=next.movie?.id!==roomRef.current.movie?.id;
      roomRef.current=next;setRoom(next);sync(next.state,changed);
-     if(changed){setTime(0);setSeek(null);setSource(null);setModeMovie(next.movie?.id||"");setPlaybackBlocked(false);setError("")}
+     if(changed){setTime(0);setDriftMs(null);setSeek(null);setSource(null);setModeMovie(next.movie?.id||"");setPlaybackBlocked(false);setError("")}
      if(stream.current){
       if(!next.participants.find(p=>p.id===user.id)?.voice)emit({type:"VOICE",enabled:true});
       for(const p of next.participants.filter(p=>p.online&&p.voice&&p.id!==user.id&&!peers.current.has(p.id)))emit({type:"SIGNAL",to:p.id,data:{ready:true}})
      }
      for(const id of peers.current.keys())if(!next.participants.some(p=>p.id===id&&p.online&&p.voice))clearPeer(id)
     }else if(data.type==="SYNC")sync(data.state);
-    else if(data.type==="PONG"){const sent=pings.current.get(data.nonce);if(sent!==undefined){clock.current=data.timestamp-(sent+Date.now()/1000)/2;pings.current.delete(data.nonce)}sync(data.state)}
+    else if(data.type==="PONG"){const sent=pings.current.get(data.nonce);if(sent!==undefined){const received=Date.now()/1000;clock.current=data.timestamp-(sent+received)/2;setRttMs(Math.max(0,Math.round((received-sent)*1000)));pings.current.delete(data.nonce)}sync(data.state)}
     else if(data.type==="CHAT"){const m:Message=data.message;setRoom(r=>({...r,messages:r.messages.some(item=>item.id===m.id)?r.messages:[...r.messages,m].slice(-100)}))}
     else if(data.type==="REACTION"){const id=++reactionId.current;setReactions(r=>[...r.slice(-4),{id,emoji:data.emoji,username:data.username}]);setTimeout(()=>setReactions(r=>r.filter(item=>item.id!==id)),2800)}
     else if(data.type==="SIGNAL")void handleSignal(data.from,data.data);
@@ -104,7 +108,7 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
    ping=setInterval(()=>{if(!roomReady||ws.readyState!==WebSocket.OPEN)return;const nonce=String(Date.now());pings.current.set(nonce,Date.now()/1000);if(pings.current.size>6)pings.current.delete(pings.current.keys().next().value!);emit({type:"PING",nonce,position:video.current?.currentTime})},2500);
    ws.onclose=e=>{
     clearTimeout(handshake);clearInterval(ping);pings.current.clear();if(stopped||socket.current!==ws||manualExit.current)return;
-    connectedRef.current=false;stopVoice();
+    connectedRef.current=false;setDriftMs(null);setRttMs(null);stopVoice();
     if(e.code===1008){setStatus("Access denied");setError(serverError||"Room expired or access was removed. Verify the code with your host.");setSource(null);return}
     if(e.code===4001){setStatus("Another tab connected");setError("This room is open in another tab. Close the other tab or reconnect here.");setSource(null);return}
     setStatus("Reconnecting");if(attempt>=2)setError("Unable to maintain a room connection. Check the backend service and frontend origin configuration.");timer=setTimeout(connect,Math.min(15000,500*2**attempt++))
@@ -128,7 +132,7 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
   const id=setInterval(()=>{const el=video.current,s=current.current,m=roomRef.current.movie;if(!el||el.readyState<2||!s||!m)return;
    if(!connectedRef.current){if(!el.paused)el.pause();return}
    const expected=Math.min(el.duration||m.duration,Math.max(0,s.position+(s.status==="playing"?Math.max(0,Date.now()/1000+clock.current-s.timestamp)*s.rate:0)));
-   const diff=expected-el.currentTime;
+   const diff=expected-el.currentTime;setDriftMs(Math.round(diff*1000));
    if(Math.abs(diff)>.9||s.status==="paused"&&Math.abs(diff)>.1){el.currentTime=expected;el.playbackRate=1}
    else el.playbackRate=s.status==="playing"?Math.max(.95,Math.min(1.05,1+diff*.15)):1;
    if(s.status==="playing"&&el.paused&&Date.now()/1000+clock.current>=s.timestamp)el.play().then(()=>setPlaybackBlocked(false)).catch(()=>setPlaybackBlocked(true));
@@ -149,9 +153,23 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
   }else emit({type:"LEAVE"});
   if(!manualExit.current){manualExit.current=true;stopVoice();exitRef.current()}
  }
+ useEffect(()=>{
+  if(!shareOpen||!host)return;
+  const controller=new AbortController();setShare(null);setShareError("");setShareLoading(true);setLinkCopied(false);
+  api<RoomShare>("/api/rooms/"+room.code+"/share",token,{method:"POST",signal:controller.signal})
+   .then(result=>{if(!controller.signal.aborted)setShare(result)})
+   .catch(e=>{if(!controller.signal.aborted)setShareError(e instanceof Error?e.message:"Could not generate the room link.")})
+   .finally(()=>{if(!controller.signal.aborted)setShareLoading(false)});
+  return()=>controller.abort();
+ },[shareOpen,host,room.code,token,shareRetry]);
  async function copyRoomCode(){
   try{await navigator.clipboard.writeText(room.code);setCodeCopied(true);setTimeout(()=>setCodeCopied(false),2000)}
-  catch{codeField.current?.focus();codeField.current?.select();setNotice("Select and copy the room code.")}
+  catch{const field=shareOpen?shareCodeField.current:codeField.current;field?.focus();field?.select();if(shareOpen)setShareError("Select and copy the room code manually.");else setNotice("Select and copy the room code.")}
+ }
+ async function copyInviteLink(){
+  if(!share)return;
+  try{await navigator.clipboard.writeText(share.url);setLinkCopied(true);setTimeout(()=>setLinkCopied(false),2000)}
+  catch{shareField.current?.focus();shareField.current?.select();setShareError("Select and copy the link manually.")}
  }
  async function fullscreen(){try{if(document.fullscreenElement)await document.exitFullscreen();else await stage.current?.requestFullscreen()}catch{setNotice("Fullscreen isn't available on this device.")}}
 
@@ -159,7 +177,7 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
   <header className="watch-header"><div className="room-header-title"><button className="icon-btn" title="Leave room" aria-label="Leave room" disabled={leaving} onClick={leave}><ArrowLeft size={21}/></button><span className="brand-icon"><Orbit size={24}/></span><div><strong>{room.name||movie?.title||"Lounge"}</strong><small>{movie?"Theater":"Lounge"} · {online.length} online</small></div></div>
    <div className="room-header-actions"><span className={"connection "+(connected?"connected":"")}><span className="connection-dot"/>{status}</span>{host&&<button className="icon-btn" aria-label="Room settings" onClick={()=>{setModeMovie(movieId);setSettingsOpen(true)}}><Settings2 size={20}/></button>}<button className="icon-btn" aria-label={sideOpen?"Hide room sidebar":"Show room sidebar"} onClick={()=>setSideOpen(v=>!v)}>{sideOpen?<PanelRightClose size={20}/>:<PanelRightOpen size={20}/>}</button></div>
   </header>
-  {host&&<div className="room-code-bar"><div className="room-code-details"><span>Room code</span><input aria-label="Host room code" ref={codeField} readOnly value={room.code.match(/.{1,4}/g)?.join("-")||room.code} onFocus={e=>e.currentTarget.select()}/></div><button className="button subtle" onClick={copyRoomCode}><Copy size={16}/> {codeCopied?"Copied!":"Copy code"}</button></div>}
+  {host&&<div className="room-code-bar"><div className="room-code-details"><span>Room code</span><input aria-label="Host room code" ref={codeField} readOnly value={formatRoomCode(room.code)} onFocus={e=>e.currentTarget.select()}/></div><div className="room-code-buttons"><button className="button subtle" onClick={copyRoomCode}><Copy size={16}/> {codeCopied?"Copied!":"Copy code"}</button><button className="button primary" onClick={()=>setShareOpen(true)}><Link2 size={16}/> Invite link</button></div></div>}
   {(status==="Access denied"||status==="Another tab connected")&&<div className="room-reconnect"><button className="button subtle" onClick={()=>{setError("");setReconnectKey(v=>v+1)}}>Reconnect</button>{status==="Access denied"&&<button className="button text-button" onClick={()=>{manualExit.current=true;exitRef.current()}}>Back to rooms</button>}</div>}
   {error&&<div role="alert" className="toast error">{error}{movie&&connected&&<button className="button text-button" onClick={()=>refresh().catch(e=>setError(e.message))}>Retry media</button>}<button className="icon-btn" aria-label="Dismiss" onClick={()=>setError("")}><X size={18}/></button></div>}
   {notice&&<div className="toast" role="status">{notice}<button className="icon-btn" aria-label="Dismiss" onClick={()=>setNotice("")}><X size={17}/></button></div>}
@@ -173,7 +191,7 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
        <div className="control-row"><button className="icon-btn" disabled={!host||!connected} aria-label={state?.status==="playing"?"Pause":"Play"} onClick={()=>command(state?.status==="playing"?"PAUSE":"PLAY")}>{state?.status==="playing"?<Pause size={23}/>:<Play size={23}/>}</button><span className="video-time">{formatTime(time)} / {formatTime(movie.duration)}</span><span className="control-spacer"/><button className="icon-btn" aria-label={volume===0?"Unmute movie":"Mute movie"} onClick={()=>setVolume(v=>v===0?1:0)}>{volume===0?<VolumeX size={20}/>:<Volume2 size={20}/>}</button><input className="volume-slider" aria-label="Movie volume" type="range" min={0} max={1} step={.01} value={volume} onChange={e=>setVolume(Number(e.target.value))}/><button className="icon-btn" aria-label="Fullscreen" onClick={fullscreen}><Maximize size={19}/></button></div>
       </div>
       <div className="reaction-floats" aria-live="polite">{reactions.map(r=><span key={r.id}>{r.emoji}<small>{r.username}</small></span>)}</div>
-     </div><div className="movie-info"><div><h1>{movie.title}</h1><small>{room.name&&room.name!==movie.title?room.name+" · ":""}{movie.resolution} · {host?"You're the host":"Host controls playback"}</small></div><span className="mode-tag"><Film size={16}/> Theater</span></div></>:
+     </div><div className="movie-info"><div><h1>{movie.title}</h1><small>{room.name&&room.name!==movie.title?room.name+" · ":""}{movie.resolution} · {host?"You're the host":"Host controls playback"}</small></div><div className="playback-statuses"><span className={"mode-tag playback-pill "+(state?.status==="playing"?"is-playing":"")}><span className="connection-dot"/>{state?.status==="playing"?"Playing":"Paused"}</span>{bufferingCount>0&&<span className="mode-tag"><LoaderCircle size={14} className="spin"/> {bufferingCount} buffering</span>}<span className="mode-tag sync-pill" title={driftMs===null?"Waiting for video data":"Measured local playhead drift from the shared timeline"}>{connected&&driftMs!==null?<><Wifi size={14}/> {Math.abs(driftMs)<1000?"Synced":"Resyncing"} · {Math.abs(driftMs)} ms</>:<><Wifi size={14}/> {connected?"Loading media":"Offline"}</>}</span>{rttMs!==null&&<span className="mode-tag latency-pill" title="Round-trip delay to the room server">{rttMs} ms RTT</span>}</div></div></>:
      <div className="lounge-stage cosmic-scene"><div className="lounge-content"><span className="modal-icon"><Headphones size={30}/></span><h1>{room.name||"Lounge"}</h1><p>No movie needed. Just good company.</p><div className="lounge-avatars">{online.map(p=><span key={p.id} className={"lounge-person "+(speaking.has(p.id)?"speaking":"")}><span className="avatar large">{p.username[0]?.toUpperCase()}</span><small>{p.username}</small></span>)}</div><button className="button primary" disabled={!connected||voiceBusy} onClick={enableVoice}>{voice?<MicOff size={19}/>:<Headphones size={19}/>} {voice?"Leave voice":"Join voice"}</button></div><div className="reaction-floats" aria-live="polite">{reactions.map(r=><span key={r.id}>{r.emoji}<small>{r.username}</small></span>)}</div></div>}
     <div className="room-toolbar"><div className="toolbar-group">
      <button className={"button "+(voice?"voice-active":"subtle")} disabled={!connected||voiceBusy} onClick={enableVoice}>{voice?<Headphones size={19}/>:<MicOff size={19}/>} {voice?"Leave voice":"Join voice"}</button>
@@ -182,9 +200,10 @@ export default function WatchRoom({initial,token,user,movies,onExit}:{initial:Ro
     </div><button className="button subtle" onClick={()=>{setSideOpen(true);setSideTab("crew")}}><Users size={18}/> <span>{online.length}</span></button></div>
    </section>
    {sideOpen&&<aside className="room-side"><div className="side-tabs"><button className={sideTab==="chat"?"active":""} onClick={()=>setSideTab("chat")}><MessageCircle size={18}/> Chat</button><button className={sideTab==="crew"?"active":""} onClick={()=>setSideTab("crew")}><Users size={18}/> The crew <span>{online.length}</span></button></div>
-    {sideTab==="chat"?<><div className="messages">{room.messages.length?room.messages.map(m=><div key={m.id} className={"chat-message "+(m.user_id===user.id?"own":"")}><span className="avatar chat-avatar">{m.username[0]?.toUpperCase()}</span><div><div className="message-meta"><strong>{m.user_id===user.id?"You":m.username}</strong><small>{new Date(m.created_at).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}</small></div><p>{m.text}</p></div></div>):<div className="chat-empty"><MessageCircle size={28}/><p>Say hello to the room.</p></div>}<div ref={messageEnd}/></div><form className="send" onSubmit={e=>{e.preventDefault();if(chat.trim()&&connected){emit({type:"CHAT",text:chat});setChat("")}}}><input aria-label="Message" placeholder="Say something…" maxLength={1500} value={chat} onChange={e=>setChat(e.target.value)}/><button className="button primary" aria-label="Send message" disabled={!connected||!chat.trim()}><Send size={18}/></button></form></>:<div className="crew-list">{room.participants.map(p=><div className="crew-person" key={p.id}><span className={"avatar "+(speaking.has(p.id)?"speaking":"")}>{p.username[0]?.toUpperCase()}<span className={"presence-dot "+(p.online?"online":"")}/></span><div><strong>{p.id===user.id?"You":p.username}</strong><small>{p.id===room.host_id?"Host · ":""}{p.buffering?"Buffering":p.voice?"In voice":p.online?"Online":"Offline"}</small></div>{p.voice&&<Mic size={16} className="voice-icon"/>}{host&&p.id!==user.id&&<button className="button text-button" onClick={()=>{if(window.confirm("Remove "+p.username+" from this room?"))emit({type:"REMOVE",user_id:p.id})}}>Remove</button>}</div>)}</div>}
+    {sideTab==="chat"?<><div className="messages">{room.messages.length?room.messages.map(m=>m.kind==="system"?<div key={m.id} className="system-message"><span>{m.text}</span></div>:<div key={m.id} className={"chat-message "+(m.user_id===user.id?"own":"")}><span className="avatar chat-avatar">{m.username[0]?.toUpperCase()}</span><div><div className="message-meta"><strong>{m.user_id===user.id?"You":m.username}</strong><small>{new Date(m.created_at).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"})}</small></div><p>{m.text}</p></div></div>):<div className="chat-empty"><MessageCircle size={28}/><p>Say hello to the room.</p></div>}<div ref={messageEnd}/></div><form className="send" onSubmit={e=>{e.preventDefault();if(chat.trim()&&connected){emit({type:"CHAT",text:chat});setChat("")}}}><input aria-label="Message" placeholder="Say something…" maxLength={1500} value={chat} onChange={e=>setChat(e.target.value)}/><button className="button primary" aria-label="Send message" disabled={!connected||!chat.trim()}><Send size={18}/></button></form></>:<div className="crew-list">{room.participants.map(p=><div className="crew-person" key={p.id}><span className={"avatar "+(speaking.has(p.id)?"speaking":"")}>{p.username[0]?.toUpperCase()}<span className={"presence-dot "+(p.online?"online":"")}/></span><div><strong>{p.id===user.id?"You":p.username}</strong><small>{p.id===room.host_id?"Host · ":""}{p.buffering?"Buffering":p.voice?"In voice":p.online?"Online":"Offline"}</small></div>{p.voice&&<Mic size={16} className="voice-icon"/>}{host&&p.id!==user.id&&<button className="button text-button" onClick={()=>{if(window.confirm("Remove "+p.username+" from this room?"))emit({type:"REMOVE",user_id:p.id})}}>Remove</button>}</div>)}</div>}
    </aside>}
   </main>
+  {host&&shareOpen&&<div className="overlay" onClick={()=>setShareOpen(false)}><section className="modal share-modal" role="dialog" aria-modal="true" aria-label="Share room" onClick={e=>e.stopPropagation()}><button className="modal-close icon-btn" aria-label="Close share dialog" onClick={()=>setShareOpen(false)}><X size={19}/></button><span className="modal-icon"><Link2 size={25}/></span><h2>Bring your people in.</h2><p>Share this room code or link. Friends still need a verified account to join.</p><div className="share-code-panel"><span>Room code</span><input aria-label="Share room code" readOnly value={formatRoomCode(room.code)} onFocus={e=>e.currentTarget.select()} ref={shareCodeField}/><button className="button subtle" onClick={copyRoomCode}>{codeCopied?<Check size={16}/>:<Copy size={16}/>} {codeCopied?"Copied!":"Copy code"}</button></div>{shareLoading?<div className="share-loading"><LoaderCircle size={19} className="spin"/> Creating your room link…</div>:share?<><label>Invite link<input ref={shareField} readOnly value={share.url} onFocus={e=>e.currentTarget.select()}/></label><button className="button primary" onClick={copyInviteLink}>{linkCopied?<Check size={18}/>:<Copy size={18}/>} {linkCopied?"Link copied":"Copy invite link"}</button></>:<button className="button subtle" onClick={()=>setShareRetry(n=>n+1)}>Retry link generation</button>}{shareError&&<p className="inline-error" role="alert">{shareError}</p>}<small>Anyone with the code and a verified account can join while this room is open. Share it privately.</small></section></div>}
   {host&&settingsOpen&&<div className="overlay" onClick={()=>setSettingsOpen(false)}><section className="modal" role="dialog" aria-modal="true" aria-label="Room settings" onClick={e=>e.stopPropagation()}><button className="modal-close icon-btn" aria-label="Close" onClick={()=>setSettingsOpen(false)}><X size={19}/></button><span className="modal-icon"><Settings2 size={24}/></span><h2>Room settings</h2><form onSubmit={e=>{e.preventDefault();emit({type:"SET_MOVIE",movie_id:modeMovie||null});setSettingsOpen(false)}}><label>Room mode<select value={modeMovie} onChange={e=>setModeMovie(e.target.value)}><option value="">Lounge — no movie</option>{movies.map(m=><option value={m.id} key={m.id}>Theater — {m.title}</option>)}</select></label><button className="button primary" disabled={!connected||modeMovie===movieId}>Switch mode</button></form>{movie&&<label className="check"><input type="checkbox" checked={room.group_wait} onChange={e=>emit({type:"GROUP_WAIT",enabled:e.target.checked})}/> Wait for buffering viewers</label>}<button className="button danger" disabled={leaving} onClick={leave}><LogOut size={17}/> Close room</button></section></div>}
  </div>
 }

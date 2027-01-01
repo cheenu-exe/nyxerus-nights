@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session as DBSession
 from .config import settings
-from .db import db, Session, User, Movie, Room, Participant, State, Message, now
+from .db import db, Session, User, Movie, Room, Participant, State, Message, WatchHistory, now
 from .security import current_user, require_admin, verify_token, upsert_user, is_admin
 from .media import stage_file, save_staged, StagedUpload, public_movie, signed_url, client
 from .sync import transition, snapshot
@@ -76,7 +76,7 @@ def member(s, room, user_id):
     return p
 
 def message_payload(s,m):
-    return {"id":m.id,"user_id":m.user_id,"username":s.get(User,m.user_id).username,"text":m.message,"created_at":m.created_at.isoformat()}
+    return {"id":m.id,"user_id":m.user_id,"username":s.get(User,m.user_id).username,"text":m.message,"kind":m.kind,"created_at":m.created_at.isoformat()}
 
 def room_payload(s,room):
     members=s.scalars(select(Participant).where(Participant.room_id==room.id,Participant.role!="removed")).all()
@@ -253,6 +253,7 @@ def create_room(body:CreateRoom,user:User=Depends(require_admin),s:DBSession=Dep
               password_hash=None,expires_at=now()+timedelta(hours=24))
     s.add(room);s.flush()
     s.add(Participant(room_id=room.id,user_id=user.id,role="host"))
+    s.add(Message(room_id=room.id,user_id=user.id,message=user.username+" started the room.",kind="system"))
     if movie: s.add(State(room_id=room.id,movie_id=movie.id,server_timestamp=time.time()))
     s.commit()
     return room_payload(s,room)
@@ -277,15 +278,73 @@ def join(code: str, user: User=Depends(current_user), s: DBSession=Depends(db)):
         if len(s.scalars(select(Participant).where(Participant.room_id==room.id, Participant.role!="removed")).all()) >= 8:
             raise HTTPException(409, "Room is full (maximum 8 members).")
         s.add(Participant(room_id=room.id, user_id=user.id, role="viewer"))
+        s.add(Message(room_id=room.id,user_id=user.id,message=user.username+" joined the room.",kind="system"))
         s.commit()
     return room_payload(s, room)
+
+
+@app.post("/api/rooms/{code}/share")
+def share_room(code:str,user:User=Depends(require_admin),s:DBSession=Depends(db)):
+    room=get_room(s,code);member(s,room,user.id)
+    if room.host_id!=user.id:
+        raise HTTPException(403,"Only the host can generate a room link.")
+    limit(("share",user.id),30,60)
+    # No recipient-bound token or password: the link is a convenient form of
+    # the same high-entropy room code, and still requires verified sign-in.
+    return {"code":room.room_code,"url":settings().frontend_origin.rstrip("/")+"/room/"+room.room_code}
+
+
+def remember_movie(s,user_id,movie_id,room_id):
+    # Idempotent per account and movie. A history failure must not interrupt a
+    # movie that has already been authorized.
+    try:
+        if s.bind.dialect.name=="postgresql":
+            from sqlalchemy.dialects.postgresql import insert
+        else:
+            from sqlalchemy.dialects.sqlite import insert
+        values={"user_id":user_id,"movie_id":movie_id,"room_id":room_id,"opened_at":now()}
+        stmt=insert(WatchHistory).values(**values)
+        s.execute(stmt.on_conflict_do_update(index_elements=["user_id","movie_id"],
+            set_={"room_id":room_id,"opened_at":values["opened_at"]}))
+        s.commit()
+    except Exception as exc:
+        s.rollback()
+        log.warning("Could not record recent movie: %s",type(exc).__name__)
+
+
+@app.get("/api/history")
+def recent_history(user:User=Depends(current_user),s:DBSession=Depends(db)):
+    if not user.email_verified:
+        return []
+    rows=s.execute(select(WatchHistory,Movie).join(Movie,Movie.id==WatchHistory.movie_id)
+        .where(WatchHistory.user_id==user.id).order_by(WatchHistory.opened_at.desc()).limit(8)).all()
+    result=[]
+    for item,movie in rows:
+        active_code=None
+        # A historical item is not a playback authorization. Only offer rejoin
+        # while the viewer has an active membership in the same theater.
+        if item.room_id:
+            room=s.scalar(select(Room).where(Room.id==item.room_id,Room.status=="open",Room.expires_at>now(),Room.movie_id==movie.id))
+            if room and is_admin(s.get(User,room.host_id)):
+                p=s.scalar(select(Participant).where(Participant.room_id==room.id,Participant.user_id==user.id,Participant.role!="removed"))
+                if p: active_code=room.room_code
+        result.append({"movie":{"id":movie.id,"title":movie.title,"duration":movie.duration,"resolution":movie.resolution,"poster_url":movie.poster_url},
+            "opened_at":item.opened_at.isoformat(),"room_code":active_code})
+    return result
 
 
 @app.post("/api/media/{movie_id}/authorize")
 def authorize(movie_id:str,body:Authorize,user:User=Depends(current_user),s:DBSession=Depends(db)):
     room=get_room(s,body.room_code);member(s,room,user.id)
     if not room.movie_id or room.movie_id!=movie_id: raise HTTPException(403,"Movie not assigned to room")
-    return {"url":signed_url(s.get(Movie,movie_id)),"expires_in":settings().signed_url_seconds}
+    try:
+        url=signed_url(s.get(Movie,movie_id))
+    except HTTPException: raise
+    except Exception as exc:
+        log.warning("Media authorization failed: %s",type(exc).__name__)
+        raise HTTPException(503,"Private media is unavailable. Check the storage configuration.") from exc
+    remember_movie(s,user.id,movie_id,room.id)
+    return {"url":url,"expires_in":settings().signed_url_seconds}
 
 @app.get("/api/media/{movie_id}/metadata")
 def metadata(movie_id:str,user:User=Depends(require_admin),s:DBSession=Depends(db)):
@@ -368,7 +427,13 @@ async def room_socket(ws:WebSocket,code:str):
                         if not state or not movie: continue
                         if not host or event.get("revision")!=state.revision:
                             await ws.send_json({"type":"SYNC","state":snapshot(state)});continue
-                        if kind in {"PLAY","PAUSE"}: group_paused.discard(room_id)
+                        if kind=="PLAY" and room.group_wait and buffering[room_id]:
+                            if state.playback_status=="playing":
+                                transition(state,"PAUSE",at,movie.duration);s.commit()
+                            group_paused.add(room_id)
+                            await push_room(s,room)
+                            continue
+                        if kind in {"PLAY","PAUSE","ENDED"}: group_paused.discard(room_id)
                         try: transition(state,kind,at+0.2 if kind=="PLAY" else at,movie.duration,event.get("position"))
                         except ValueError:
                             await ws.send_json({"type":"ERROR","message":"Invalid playback command"});continue
@@ -423,7 +488,9 @@ async def room_socket(ws:WebSocket,code:str):
                         s.commit();await push_room(s,room)
                     elif kind=="GROUP_WAIT" and host and state and movie:
                         room.group_wait=bool(event.get("enabled"))
-                        if not room.group_wait and room_id in group_paused:
+                        if room.group_wait and buffering[room_id] and state.playback_status=="playing":
+                            transition(state,"PAUSE",at,movie.duration);group_paused.add(room_id)
+                        elif not room.group_wait and room_id in group_paused:
                             transition(state,"PLAY",at+0.2,movie.duration);group_paused.discard(room_id)
                         s.commit();await push_room(s,room)
                     elif kind=="TRANSFER":
@@ -438,6 +505,8 @@ async def room_socket(ws:WebSocket,code:str):
                             # Keep a durable removal marker. A known room code must not
                             # let a removed member immediately regain access.
                             target_member.role="removed"
+                            target_user=s.get(User,target)
+                            s.add(Message(room_id=room_id,user_id=user_id,kind="system",message=target_user.username+" was removed by the host."))
                             s.commit()
                             peer=connections[room_id].pop(target,None);buffering[room_id].discard(target);voice_members[room_id].discard(target)
                             if peer:

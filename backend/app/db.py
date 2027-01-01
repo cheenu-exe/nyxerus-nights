@@ -86,7 +86,15 @@ class Message(Base):
     room_id: Mapped[str] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"), index=True)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
     message: Mapped[str] = mapped_column(String(1500))
+    kind: Mapped[str] = mapped_column(String(12), default="chat", server_default="chat")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class WatchHistory(Base):
+    __tablename__ = "watch_history"
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id",ondelete="CASCADE"), primary_key=True)
+    movie_id: Mapped[str] = mapped_column(ForeignKey("movies.id",ondelete="CASCADE"), primary_key=True)
+    room_id: Mapped[str | None] = mapped_column(ForeignKey("rooms.id",ondelete="SET NULL"))
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
 
 def make_url():
     url = settings().database_url

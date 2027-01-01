@@ -326,3 +326,86 @@ def test_room_code_removal_rejoin_capacity_and_reliable_close(monkeypatch):
             assert client.post(route+"/close",headers=auth("host")).status_code==200
             assert host.receive_json()["type"]=="CLOSED"
         assert client.post(route+"/join",headers=auth("overflow")).status_code==404
+
+
+def test_host_share_link_private_history_and_system_activity(monkeypatch):
+    from app import main,security
+    Base.metadata.create_all(engine)
+    def identity(token):
+        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z","user_metadata":{"username":token}}
+    monkeypatch.setattr(main,"verify_token",identity)
+    monkeypatch.setattr(security,"verify_token",identity)
+    monkeypatch.setattr(main,"signed_url",lambda movie:"https://example.invalid/private-authorized-test")
+    with Session() as db:
+        movie=Movie(title="Original share test",description="",object_key="share-test-"+str(time.time()),
+          file_size=200,duration=90,resolution="320x180",video_codec="h264",audio_codec="aac",
+          bitrate=100,mime_type="video/mp4",sha256="0"*64)
+        db.add(movie);db.commit();movie_id=movie.id
+    auth=lambda who:{"Authorization":"Bearer "+who}
+    with TestClient(main.app) as client:
+        created=client.post("/api/rooms",headers=auth("host"),json={"movie_id":movie_id,"name":"Share test"})
+        assert created.status_code==201,created.text
+        assert created.json()["messages"][0]["kind"]=="system"
+        code=created.json()["code"];route="/api/rooms/"+code
+        assert client.post(route+"/share").status_code==401
+        assert client.post(route+"/share",headers=auth("shareviewer")).status_code==403
+        link=client.post(route+"/share",headers=auth("host"))
+        assert link.json()=={"code":code,"url":"http://localhost:3000/room/"+code}
+        assert client.get("/api/history",headers=auth("shareviewer")).json()==[]
+        assert client.post("/api/media/"+movie_id+"/authorize",headers=auth("shareviewer"),json={"room_code":code}).status_code==403
+        joined=client.post(route+"/join",headers=auth("shareviewer"))
+        assert joined.status_code==200
+        assert sum(m["kind"]=="system" and m["text"]=="shareviewer joined the room." for m in joined.json()["messages"])==1
+        repeated=client.post(route+"/join",headers=auth("shareviewer"))
+        assert sum(m["kind"]=="system" and m["text"]=="shareviewer joined the room." for m in repeated.json()["messages"])==1
+        for _ in range(2):
+            assert client.post("/api/media/"+movie_id+"/authorize",headers=auth("shareviewer"),json={"room_code":code}).status_code==200
+        recent=client.get("/api/history",headers=auth("shareviewer")).json()
+        assert len(recent)==1 and recent[0]["movie"]["id"]==movie_id and recent[0]["room_code"]==code
+        assert "url" not in recent[0] and "object_key" not in recent[0]["movie"]
+        assert client.get("/api/history",headers=auth("shareoutsider")).json()==[]
+        assert client.get("/api/movies",headers=auth("shareviewer")).status_code==403
+        assert client.post(route+"/close",headers=auth("host")).status_code==200
+        assert client.get("/api/history",headers=auth("shareviewer")).json()[0]["room_code"] is None
+        assert client.post(route+"/share",headers=auth("host")).status_code==404
+
+
+def test_group_wait_when_viewer_already_buffering(monkeypatch):
+    Base.metadata.create_all(engine)
+    def identity(token):
+        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+    monkeypatch.setattr(main,"verify_token",identity)
+    monkeypatch.setattr(security,"verify_token",identity)
+    with Session() as db:
+        m=Movie(title="Group wait test",description="",object_key="group-test-"+str(time.time()),
+          file_size=200,duration=90,resolution="320x180",video_codec="h264",audio_codec="aac",
+          bitrate=100,mime_type="video/mp4",sha256="0"*64)
+        db.add(m);db.commit();movie_id=m.id
+    auth=lambda who:{"Authorization":"Bearer "+who}
+    origin={"Origin":"http://localhost:3000"}
+    with TestClient(main.app) as client:
+        created=client.post("/api/rooms",headers=auth("host"),json={"movie_id":movie_id})
+        assert created.status_code==201
+        code=created.json()["code"]
+        assert client.post("/api/rooms/"+code+"/join",headers=auth("groupviewer")).status_code==200
+        with client.websocket_connect("/ws/rooms/"+code,headers=origin) as h:
+            h.send_json({"token":"host"});h.receive_json()
+            with client.websocket_connect("/ws/rooms/"+code,headers=origin) as v:
+                v.send_json({"token":"groupviewer"});v.receive_json();h.receive_json()
+                h.send_json({"type":"PLAY","revision":0})
+                assert h.receive_json()["state"]["status"]=="playing"
+                assert v.receive_json()["state"]["status"]=="playing"
+                v.send_json({"type":"BUFFERING"})
+                assert h.receive_json()["room"]["state"]["status"]=="playing"
+                v.receive_json()
+                h.send_json({"type":"GROUP_WAIT","enabled":True})
+                a=h.receive_json()["room"];b=v.receive_json()["room"]
+                assert a["state"]["status"]==b["state"]["status"]=="paused"
+                h.send_json({"type":"PLAY","revision":a["state"]["revision"]})
+                assert h.receive_json()["room"]["state"]["status"]=="paused"
+                assert v.receive_json()["room"]["state"]["status"]=="paused"
+                v.send_json({"type":"READY"})
+                assert h.receive_json()["room"]["state"]["status"]=="playing"
+                assert v.receive_json()["room"]["state"]["status"]=="playing"
+                h.send_json({"type":"CLOSE"})
+                assert h.receive_json()["type"]==v.receive_json()["type"]=="CLOSED"
