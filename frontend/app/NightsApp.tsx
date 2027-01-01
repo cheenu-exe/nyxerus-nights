@@ -3,13 +3,29 @@
 import {useEffect,useRef,useState,useCallback} from "react";
 import {ArrowRight,Check,Clapperboard,Film,Headphones,Library,Link2,LoaderCircle,LogOut,Plus,Search,Settings2,Upload,Users,X,HardDrive,FileVideo,Clock,Play,Info,CalendarClock,Cloud,Trash2,Copy,Pencil,BadgeCheck,ShieldCheck,MessageCircle,Zap,RefreshCw} from "lucide-react";
 import type {Session} from "@supabase/supabase-js";
-import {supabase,api,uploadWithProgress,UploadHttpError} from "../lib/api";
+import {supabase,api,uploadWithProgress,UploadHttpError,ApiHttpError} from "../lib/api";
+import {backendReady,retryRead,type StartupPhase} from "../lib/bootstrap";
 import {Movie,Room,RoomMode,RoomSummary,User,RecentMovie,ScheduledShow,formatTime} from "../lib/types";
 import {normalizeRoomCode,formatRoomCode,roomPath,codeFromRoomInput} from "../lib/rooms";
 import WatchRoom from "../components/WatchRoom";
 import UploadProgress,{type UploadStatus,type StorageProgress} from "../components/UploadProgress";
 
 type Modal="auth"|"join"|"create"|"upload"|"profile"|"details"|"edit"|null;
+type StartupState={key:string;status:"loading"|"ready"|"error";phase:StartupPhase;retrying:boolean;message?:string};
+const STARTUP_STAGES: {id:StartupPhase;label:string}[]=[{id:"backend",label:"Connecting to the backend"},{id:"account",label:"Verifying your account & permissions"},{id:"dashboard",label:"Loading rooms and movie library"},{id:"room",label:"Restoring your room"}];
+
+function StartupScreen({phase,retrying,error,signedIn,onRetry,onSignOut}:{phase:StartupPhase;retrying:boolean;error?:string;signedIn:boolean;onRetry:()=>void;onSignOut:()=>void}){
+ const stages=STARTUP_STAGES.slice(0,signedIn?(phase==="room"?4:3):1);
+ const index=stages.findIndex(s=>s.id===phase);
+ return <main className="startup-screen"><section className="startup-card" aria-busy={!error}>
+  <span className="brand-icon"><Clapperboard size={26}/></span>
+  <h1>{error?"Couldn't open Nyxerus Nights":"Opening Nyxerus Nights"}</h1>
+  <p className="startup-description">{error?"Your dashboard stays hidden until the server can confirm your access.":retrying?"The server is taking a little longer. Retrying automatically…":signedIn?"Getting your account, rooms and library ready.":"Connecting to the server…"}</p>
+  <div className="startup-stages">{stages.map((step,i)=><div key={step.id} className={"startup-step "+(i<index?"complete":i===index?"current":"")}><span>{i<index?<Check size={17}/>:i===index&&!error?<LoaderCircle className="spin" size={17}/>:<span className="startup-point"/>}</span>{step.label}</div>)}</div>
+  {error?<><p className="startup-error" role="alert">{error}</p><div className="startup-actions"><button className="button primary" onClick={onRetry}><RefreshCw size={16}/> Retry connection</button>{signedIn&&<button className="button subtle" onClick={onSignOut}><LogOut size={16}/> Sign out</button>}</div></>:<p className="startup-footer" role="status">{retrying?"Waiting for a response from the server.":"Please wait until the connection is ready."}</p>}
+ </section></main>;
+}
+
 type Probe={source_kind:string;mime_type:string;file_size:number};
 const localDate=(d:Date)=>new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);
 const fileSize=(n:number)=>n>=1024**3?(n/1024**3).toFixed(2)+" GB":(n/1024**2).toFixed(1)+" MB";
@@ -28,6 +44,7 @@ function MoviePoster({movie}:{movie:Pick<Movie,"title"|"poster_url"|"resolution"
 
 export default function NightsApp({incomingCode=""}:{incomingCode?:string}){
  const [session,setSession]=useState<Session|null>(null),[loading,setLoading]=useState(true),[user,setUser]=useState<User|null>(null);
+ const [startup,setStartup]=useState<StartupState|null>(null),[startupRetry,setStartupRetry]=useState(0),[authError,setAuthError]=useState("");
  const [rooms,setRooms]=useState<RoomSummary[]>([]),[movies,setMovies]=useState<Movie[]>([]),[recent,setRecent]=useState<RecentMovie[]>([]),[room,setRoom]=useState<Room|null>(null);
  const [modal,setModal]=useState<Modal>(null),[error,setError]=useState(""),[notice,setNotice]=useState(""),[busy,setBusy]=useState(false);
  const [signup,setSignup]=useState(false),[email,setEmail]=useState(""),[password,setPassword]=useState(""),[username,setUsername]=useState("");
@@ -37,17 +54,21 @@ export default function NightsApp({incomingCode=""}:{incomingCode?:string}){
  const [schedule,setSchedule]=useState(false),[showTime,setShowTime]=useState(""),[shows,setShows]=useState<ScheduledShow[]>([]),[copiedShow,setCopiedShow]=useState("");
  const [uploadMode,setUploadMode]=useState<"file"|"external">("external"),[externalUrl,setExternalUrl]=useState(""),[externalProbe,setExternalProbe]=useState<Probe|null>(null),[externalMinutes,setExternalMinutes]=useState("");
  const [uploadStatus,setUploadStatus]=useState<UploadStatus|null>(null),[uploading,setUploading]=useState(false);
- const uploadActive=useRef(false),pendingJoin=useRef(!!incomingCode),requestedRoom=useRef(normalizeRoomCode(incomingCode)),restoredUser=useRef<string|null>(null);
+ const uploadActive=useRef(false),pendingJoin=useRef(!!incomingCode),requestedRoom=useRef(normalizeRoomCode(incomingCode));
  const admin=!!session&&user?.id===session.user.id&&user.admin;
  const token=session?.access_token;
  const signedIn=!!session;
+ const sessionKey=session?session.user.id+":"+session.user.email+":"+(session.user.email_confirmed_at||"unconfirmed"):"guest";
+ const tokenRef=useRef(token);tokenRef.current=token;
+ const startupReady=startup?.key===sessionKey&&startup.status==="ready";
 
  useEffect(()=>{
-  if(!supabase){setLoading(false);return;}
+  if(!supabase){setAuthError("Sign-in service needs configuration.");setLoading(false);return;}
   const client=supabase;
-  client.auth.getSession().then(({data})=>{setSession(data.session);setLoading(false)});
-  const {data}=client.auth.onAuthStateChange((_,s)=>setSession(s));
-  return()=>data.subscription.unsubscribe();
+  let active=true,eventSeen=false;
+  const {data}=client.auth.onAuthStateChange((_,s)=>{if(active){eventSeen=true;setSession(s);setLoading(false);setAuthError("")}});
+  client.auth.getSession().then(({data,error})=>{if(active&&!eventSeen){setSession(data.session);setAuthError(error?.message||"");setLoading(false)}}).catch(()=>{if(active&&!eventSeen){setAuthError("Could not restore your sign-in session.");setLoading(false)}});
+  return()=>{active=false;data.subscription.unsubscribe()};
  },[]);
  useEffect(()=>{
   // Support the new /room/CODE route and old ?room=CODE links. Neither is
@@ -64,36 +85,65 @@ export default function NightsApp({incomingCode=""}:{incomingCode?:string}){
   if(!loading&&!signedIn&&requestedRoom.current){pendingJoin.current=true;setModal("auth")}
  },[loading,signedIn]);
  useEffect(()=>{
-  let active=true;
-  if(!token){restoredUser.current=null;setUser(null);setMovies([]);setRoom(null);setRooms([]);setRecent([]);setShows([]);setStorage(null);setSelected(null);return;}
+  if(loading||authError)return;
+  const controller=new AbortController(),signal=controller.signal;
+  let phase:StartupPhase="backend";
+  const update=(status:StartupState["status"],retrying=false,message?:string)=>{if(!signal.aborted)setStartup({key:sessionKey,status,phase,retrying,message})};
+  const step=(next:StartupPhase)=>{phase=next;update("loading")};
+  const read=<T,>(fn:(signal:AbortSignal)=>Promise<T>)=>retryRead(fn,signal,()=>update("loading",true));
+  const get=<T,>(path:string,requestSignal:AbortSignal)=>api<T>(path,tokenRef.current||"",{signal:requestSignal,cache:"no-store"});
+  // Each account is loaded independently. Do not render a partial dashboard or
+  // reuse another account's permissions while its own role is being checked.
+  update("loading");
+  setUser(null);setMovies([]);setRooms([]);setRecent([]);setShows([]);setStorage(null);setSelected(null);setRoom(null);
   async function load(){
-   const u=await api<User>("/api/auth/me",token!);if(!active)return;
-   setUser(u);setUsername(u.username);
-   const r=await api<RoomSummary[]>("/api/rooms",token!);if(active)setRooms(r);
-   api<RecentMovie[]>("/api/history",token!).then(items=>{if(active)setRecent(items)}).catch(()=>{});
-   api<ScheduledShow[]>("/api/schedules",token!).then(items=>{if(active)setShows(items)}).catch(()=>{});
-   if(u.admin){const [m,space]=await Promise.all([api<Movie[]>("/api/movies",token!),api<{movie_count:number;total_bytes:number}>("/api/admin/storage",token!)]);if(active){setMovies(m);setStorage(space)}}
-   else if(active){setStorage(null);setSelected(null);api<Movie[]>("/api/catalog",token!).then(items=>{if(active)setMovies(items)}).catch(()=>{if(active)setMovies([])})}
+   await read(backendReady);
+   if(signal.aborted)return;
+   if(sessionKey==="guest"){update("ready");return}
+   step("account");
+   const u=await read(s=>get<User>("/api/auth/me",s));
+   if(signal.aborted)return;
+   if(u.id!==session?.user.id||typeof u.admin!=="boolean")throw new Error("The server could not confirm your account. Sign in again.");
+   // Unverified identities have no catalog or room access. Show the verified
+   // account state without treating an expected catalog 403 as a startup error.
+   if(u.email_verified===false){
+    setUser(u);setUsername(u.username);setModal(null);update("ready");return;
+   }
+   step("dashboard");
+   const [r,h,sh,m,space]=await read(s=>Promise.all([
+    get<RoomSummary[]>("/api/rooms",s),get<RecentMovie[]>("/api/history",s),get<ScheduledShow[]>("/api/schedules",s),
+    get<Movie[]>(u.admin?"/api/movies":"/api/catalog",s),
+    u.admin?get<{movie_count:number;total_bytes:number}>("/api/admin/storage",s):Promise.resolve(null)
+   ]));
+   if(signal.aborted)return;
+   let saved:{code:string;userId:string}|null=null;
+   try{saved=JSON.parse(sessionStorage.getItem("nyxerus-active-room")||"null")}catch{}
+   const requested=requestedRoom.current;
+   const restore=!!saved&&saved.userId===u.id&&typeof saved.code==="string"&&(!requested||saved.code===requested);
+   let restored:Room|null=null;
+   if(restore){
+    step("room");
+    try{restored=await read(s=>get<Room>("/api/rooms/"+encodeURIComponent(saved!.code),s))}
+    catch(e){
+     if(signal.aborted)return;
+     if(!(e instanceof ApiHttpError)||![403,404].includes(e.status))throw e;
+     try{sessionStorage.removeItem("nyxerus-active-room")}catch{}
+     if(!requested)history.replaceState(null,"","/");
+     setNotice("Your previous room is no longer available.");
+    }
+   }
+   if(signal.aborted)return;
+   setUser(u);setUsername(u.username);setRooms(r);setRecent(h);setShows(sh);setMovies(m);setStorage(space);
+   if(restored){
+    setRoom(restored);setModal(null);pendingJoin.current=false;requestedRoom.current=null;setJoinCode("");history.replaceState(null,"",roomPath(restored.code));
+   }else if(pendingJoin.current||requested){
+    pendingJoin.current=false;if(requested)setJoinCode(requested);setModal("join");
+   }
+   update("ready");
   }
-  load().catch(e=>{if(active)setError(e.message)});return()=>{active=false};
- },[token]);
- useEffect(()=>{
-  if(!token||!user||user.id!==session?.user.id||restoredUser.current===user.id)return;
-  restoredUser.current=user.id;
-  let saved: {code:string;userId:string}|null=null;
-  try{saved=JSON.parse(sessionStorage.getItem("nyxerus-active-room")||"null")}catch{}
-  const requested=requestedRoom.current;
-  const restore=!!saved&&saved.userId===user.id&&typeof saved.code==="string"&&(!requested||saved.code===requested);
-  if(!restore){
-   if(pendingJoin.current||requested){pendingJoin.current=false;if(requested)setJoinCode(requested);setModal("join")}
-   return;
-  }
-  let active=true;
-  api<Room>("/api/rooms/"+encodeURIComponent(saved!.code),token).then(r=>{if(active){setRoom(r);setModal(null);pendingJoin.current=false;requestedRoom.current=null;setJoinCode("");history.replaceState(null,"",roomPath(r.code))}}).catch(()=>{
-   if(active){try{sessionStorage.removeItem("nyxerus-active-room")}catch{}if(requested){setJoinCode(requested);setModal("join")}else history.replaceState(null,"","/");setError("Your previous room is no longer available.")}
-  });
-  return()=>{active=false};
- },[token,user?.id,session?.user.id]);
+  void load().catch(e=>{if(!signal.aborted)update("error",false,e instanceof ApiHttpError&&e.status===401?"Your sign-in session expired. Sign out and sign in again.":e instanceof Error?e.message:"Could not connect to the backend.")});
+  return()=>controller.abort();
+ },[loading,authError,sessionKey,startupRetry]);
  useEffect(()=>{
   if(!uploading)return;
   const warn=(event:BeforeUnloadEvent)=>{event.preventDefault();event.returnValue=""};
@@ -101,7 +151,7 @@ export default function NightsApp({incomingCode=""}:{incomingCode?:string}){
  },[uploading]);
  const refreshHistory=useCallback(async()=>{if(token)try{setRecent(await api<RecentMovie[]>("/api/history",token))}catch{}},[token]);
  const refreshRooms=useCallback(async()=>{if(token)try{const [r,scheduled]=await Promise.all([api<RoomSummary[]>("/api/rooms",token),api<ScheduledShow[]>("/api/schedules",token)]);setRooms(r);setShows(scheduled)}catch(e){setError(e instanceof Error?e.message:"Couldn't refresh rooms")}},[token]);
- useEffect(()=>{if(!token||room)return;const timer=setInterval(refreshRooms,15000);return()=>clearInterval(timer)},[token,room,refreshRooms]);
+ useEffect(()=>{if(!token||room||!startupReady)return;const timer=setInterval(refreshRooms,15000);return()=>clearInterval(timer)},[token,room,refreshRooms,startupReady]);
  useEffect(()=>{if(modal==="upload"&&uploadStatus?.error&&!uploading)document.querySelector(".upload-progress")?.scrollIntoView({block:"nearest"})},[modal,uploadStatus?.error,uploading]);
  useEffect(()=>{if(!modal)return;const listener=(e:KeyboardEvent)=>{if(e.key==="Escape"&&!uploadActive.current&&!busy)setModal(null)};window.addEventListener("keydown",listener);return()=>window.removeEventListener("keydown",listener)},[modal,busy]);
 
@@ -211,10 +261,22 @@ export default function NightsApp({incomingCode=""}:{incomingCode?:string}){
   }catch(e){setUploadStatus(old=>old?{...old,reconnecting:false,error:e instanceof Error?e.message:"Upload failed. Try again."}:old)}
   finally{stopped=true;controller.abort();clearTimeout(timer);uploadActive.current=false;setUploading(false);setBusy(false)}
  }
- async function signOut(){if(uploadActive.current)return;try{sessionStorage.removeItem("nyxerus-active-room")}catch{}setModal(null);setRoom(null);setUser(null);requestedRoom.current=null;pendingJoin.current=false;setJoinCode("");history.replaceState(null,"","/");await supabase?.auth.signOut()}
+ async function signOut(){
+  if(uploadActive.current)return;
+  try{
+   const result=await supabase?.auth.signOut({scope:"local"});
+   if(result?.error)throw result.error;
+   try{sessionStorage.removeItem("nyxerus-active-room")}catch{}
+   setModal(null);setRoom(null);setUser(null);setSession(null);requestedRoom.current=null;pendingJoin.current=false;setJoinCode("");history.replaceState(null,"","/");
+  }catch(e){const message=e instanceof Error?e.message:"Could not sign out. Try again.";if(!startupReady)setStartup(previous=>previous?{...previous,status:"error",message}:previous);else setNotice(message)}
+ }
  const exit=useCallback((reason?:string)=>{setRoom(null);requestedRoom.current=null;pendingJoin.current=false;history.replaceState(null,"","/");try{sessionStorage.removeItem("nyxerus-active-room")}catch{}if(reason)setError(reason);void refreshRooms();void refreshHistory()},[refreshRooms,refreshHistory]);
 
- if(loading)return <div className="loading-screen"><Clapperboard size={36}/><span>Opening Nyxerus Nights…</span></div>;
+ if(loading)return <div className="loading-screen" role="status"><Clapperboard size={36}/><span>Opening Nyxerus Nights…</span></div>;
+ if(authError||!startupReady||signedIn&&!user){
+  const current=startup?.key===sessionKey?startup:null;
+  return <StartupScreen phase={current?.phase||"backend"} retrying={!!current?.retrying} error={authError||(current?.status==="error"?current.message:undefined)} signedIn={signedIn} onRetry={()=>{if(authError){location.reload();return}setStartup(null);setStartupRetry(v=>v+1)}} onSignOut={()=>void signOut()}/>;
+ }
  if(room&&token&&user&&user.id===session?.user.id)return <WatchRoom initial={room} token={token} user={user} movies={admin?movies:[]} onExit={exit}/>;
  const visibleShows=shows.filter(s=>s.status==="scheduled"||s.status==="live");
  const filteredMovies=movies.filter(m=>(m.title+" "+m.description+" "+(m.genre||"")+" "+(m.year||"")+" "+m.resolution+" "+m.video_codec).toLowerCase().includes(query.toLowerCase()));
@@ -229,7 +291,7 @@ export default function NightsApp({incomingCode=""}:{incomingCode?:string}){
  async function copyShowCode(code:string){
   try{await navigator.clipboard.writeText(code);setNotice("Room code copied.")}catch{window.prompt("Copy room code",code)}
  }
- const joinForm=(landing=false)=><form className={"inline-join "+(landing?"landing-join":"")} onSubmit={inlineJoin}><input aria-label="Enter room code" placeholder="Enter room code or link" value={joinCode} onChange={e=>setJoinCode(e.target.value)} required autoComplete="off" spellCheck={false} maxLength={500}/><button className="button subtle" disabled={busy}><ArrowRight size={16}/> Join{!landing?" room":""}</button></form>;
+ const joinForm=(landing=false)=><form className={"inline-join "+(landing?"landing-join":"")} onSubmit={inlineJoin}><input aria-label="Enter room code" placeholder="Enter room code or link" value={joinCode} onChange={e=>setJoinCode(e.target.value)} required autoComplete="off" spellCheck={false} maxLength={500}/><button className="button subtle" disabled={busy||user?.email_verified===false}><ArrowRight size={16}/> Join{!landing?" room":""}</button></form>;
  return <div className="app-shell">
   <header className="app-header"><div className="cinema-container header-inner">
    <Brand onClick={()=>{setError("");window.scrollTo({top:0,behavior:"smooth"})}}/>
@@ -255,7 +317,7 @@ export default function NightsApp({incomingCode=""}:{incomingCode?:string}){
    <section className="landing-section alternate" id="library"><div className="cinema-container"><div className="section-title"><div><h2>In the library now</h2><p className="section-intro">Your private movie collection is available after sign-in.</p></div><button className="button subtle" onClick={()=>startAuth()}>Sign in <ArrowRight size={16}/></button></div><div className="empty-state"><Film size={32}/><p>Sign in to explore the library.</p></div></div></section>
   </main>:<main className="cinema-container dashboard">
    <div className="dashboard-welcome"><div><h1>Welcome back{user?.username?", "+user.username.split(" ")[0]:""}</h1><p>Pick a movie, join a room, or plan your next movie night.</p></div>{joinForm()}</div>
-   <div className={"admin-banner "+(admin?"is-admin":"")}><div className="banner-message">{admin?<BadgeCheck size={23}/>:<ShieldCheck size={23}/>}<div><strong>{admin?"Administrator":"Room member"}</strong><small>{admin?"You can upload movies, schedule shows and create rooms.":"Join a room with a code or link from the admin."}</small></div></div>{admin&&<div className="banner-actions"><button className="button subtle" onClick={()=>openSchedule()}><CalendarClock size={17}/> Schedule show</button><button className="button primary" onClick={openUpload}><Upload size={17}/> Upload movie</button></div>}</div>
+   <div className={"admin-banner "+(admin?"is-admin":"")}><div className="banner-message">{admin?<BadgeCheck size={23}/>:<ShieldCheck size={23}/>}<div><strong>{admin?"Administrator":user?.email_verified===false?"Verify your email":"Room member"}</strong><small>{admin?"You can upload movies, schedule shows and create rooms.":user?.email_verified===false?"Confirm your email through Supabase and sign in again to unlock room access.":"Join a room with a code or link from the admin."}</small></div></div>{admin&&<div className="banner-actions"><button className="button subtle" onClick={()=>openSchedule()}><CalendarClock size={17}/> Schedule show</button><button className="button primary" onClick={openUpload}><Upload size={17}/> Upload movie</button></div>}</div>
    {(visibleShows.length>0||shows.some(sh=>sh.status==="done"||sh.status==="cancelled"))&&<section className="dashboard-section"><div className="section-title"><h2 className="section-kicker"><CalendarClock size={17}/> Scheduled shows</h2></div>
     {visibleShows.length?<div className="schedule-list">{visibleShows.map(sh=><article className="schedule-card" key={sh.code||sh.title+sh.scheduled_at}><span className="schedule-icon"><CalendarClock size={22}/></span><div className="schedule-info"><strong>{sh.title}</strong><small>{sh.scheduled_at?new Date(sh.scheduled_at).toLocaleString([],{dateStyle:"medium",timeStyle:"short"}):"Live now"} <span className={"show-badge "+(sh.status==="live"?"is-live":"")}>{sh.status==="live"?"Live":"Upcoming"}</span></small>{sh.host&&sh.code&&<small className="card-room-code">Code: {formatRoomCode(sh.code)}</small>}</div><div className="schedule-actions">{sh.host&&sh.code&&<><button className="button subtle" onClick={()=>copyShowCode(sh.code!)}><Copy size={14}/> Copy code</button><button className="button subtle" onClick={()=>copyScheduled(sh.code!)}><Link2 size={14}/> {copiedShow===sh.code?"Copied":"Copy link"}</button></>}{sh.code&&<button className="button primary" onClick={()=>rejoin({code:sh.code!})}><Play size={14}/> {sh.status==="live"?"Join live":"Open lobby"}</button>}{sh.host&&sh.code&&sh.status==="scheduled"&&<button className="button text-button" onClick={()=>cancelShow(sh.code!)}>Cancel</button>}</div></article>)}</div>:<p className="section-empty">No shows scheduled yet.</p>}
     {shows.some(sh=>sh.status==="done"||sh.status==="cancelled")&&<details className="past-shows"><summary>Past shows</summary>{shows.filter(sh=>sh.status==="done"||sh.status==="cancelled").slice(0,8).map((sh,i)=><div key={i}><strong>{sh.title}</strong><small>{sh.scheduled_at?new Date(sh.scheduled_at).toLocaleString():""} · {sh.status==="done"?"Finished":"Cancelled"}</small></div>)}</details>}</section>}

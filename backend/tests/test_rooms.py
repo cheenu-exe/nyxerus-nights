@@ -8,18 +8,22 @@ os.environ["DATABASE_URL"] = "sqlite:///" + (Path(_TEST_DB.name) / "test.db").as
 os.environ.setdefault("SUPABASE_URL","https://test.invalid")
 os.environ.setdefault("SUPABASE_PUBLISHABLE_KEY","test-key")
 os.environ.setdefault("FRONTEND_ORIGIN","http://localhost:3000")
-os.environ["ADMIN_EMAILS"]="host@example.test"
+os.environ["ADMIN_EMAILS"]="viewer@example.test"  # Legacy misconfiguration must grant no access.
 
 from fastapi.testclient import TestClient
 from app import main, security
 from app.db import Base, engine, Session, Movie
+
+def identity_email(token):
+    return "cheenu.exe@gmail.com" if token in {"host","unverified"} else token+"@example.test"
+
 
 def test_room_auth_and_three_websocket_clients(monkeypatch):
     # This verifies the coordinator using a test identity provider and local database,
     # not live Supabase or real video playback.
     Base.metadata.create_all(engine)
     def fake_identity(token):
-        return {"id": token,"email":"host@example.test" if token=="unverified" else token+"@example.test",
+        return {"id": token,"email":identity_email(token),
                 "email_confirmed_at":None if token=="unverified" else "2026-01-01T00:00:00Z",
                 "user_metadata":{"username":token,"admin":True}}
     monkeypatch.setattr(main,"verify_token",fake_identity)
@@ -35,7 +39,9 @@ def test_room_auth_and_three_websocket_clients(monkeypatch):
         assert client.get("/api/movies").status_code==401
         assert client.get("/api/auth/me",headers=headers("viewer")).json()["admin"] is False
         assert client.get("/api/auth/me",headers=headers("unverified")).json()["admin"] is False
-        assert client.get("/api/auth/me",headers=headers("host")).json()["admin"] is True
+        profile = client.get("/api/auth/me",headers=headers("host")).json()
+        assert profile["admin"] is True and profile["email_verified"] is True and profile["email"] == "cheenu.exe@gmail.com"
+        assert client.get("/api/auth/me",headers=headers("unverified")).json()["email_verified"] is False
         assert client.post("/api/rooms",headers=headers("viewer"),json={"movie_id":movie_id}).status_code==403
         assert client.post("/api/rooms",headers=headers("unverified"),json={"movie_id":movie_id}).status_code==403
         assert client.get("/api/movies",headers=headers("viewer")).status_code==403
@@ -104,7 +110,7 @@ def test_admin_upload_progress(monkeypatch):
     from app import media, upload_progress
     Base.metadata.create_all(engine)
     def fake_identity(token):
-        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+        return {"id":token,"email":identity_email(token),"email_confirmed_at":"2026-01-01T00:00:00Z"}
     monkeypatch.setattr(security,"verify_token",fake_identity)
     upload_id=str(uuid4())
     route="/api/movies/uploads/"+upload_id
@@ -142,7 +148,7 @@ def test_admin_upload_progress(monkeypatch):
 def test_lounge_and_theater_modes(monkeypatch):
     Base.metadata.create_all(engine)
     def fake_identity(token):
-        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+        return {"id":token,"email":identity_email(token),"email_confirmed_at":"2026-01-01T00:00:00Z"}
     monkeypatch.setattr(main,"verify_token",fake_identity)
     monkeypatch.setattr(security,"verify_token",fake_identity)
     monkeypatch.setattr(main,"signed_url",lambda movie:"https://example.invalid/authorized")
@@ -202,7 +208,7 @@ def test_background_upload_and_actionable_r2_failure(monkeypatch):
     from app import media
     Base.metadata.create_all(engine)
     monkeypatch.setattr(security, "verify_token", lambda token: {
-        "id": token, "email": token+"@example.test", "email_confirmed_at": "2026-01-01T00:00:00Z"})
+        "id": token, "email": identity_email(token), "email_confirmed_at": "2026-01-01T00:00:00Z"})
     probe = b'{"streams":[{"codec_type":"video","codec_name":"h264","width":640,"height":480}],"format":{"duration":"10","bit_rate":"N/A"}}'
     monkeypatch.setattr(media.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(stdout=probe))
     host = {"Authorization":"Bearer host", "Origin":"http://localhost:3000"}
@@ -281,7 +287,7 @@ def test_room_code_removal_rejoin_capacity_and_reliable_close(monkeypatch):
     import pytest
     Base.metadata.create_all(engine)
     def identity(token):
-        return {"id": token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+        return {"id": token,"email":identity_email(token),"email_confirmed_at":"2026-01-01T00:00:00Z"}
     monkeypatch.setattr(main,"verify_token",identity)
     monkeypatch.setattr(security,"verify_token",identity)
     auth=lambda who:{"Authorization":"Bearer "+who}
@@ -332,7 +338,7 @@ def test_host_share_link_private_history_and_system_activity(monkeypatch):
     from app import main,security
     Base.metadata.create_all(engine)
     def identity(token):
-        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z","user_metadata":{"username":token}}
+        return {"id":token,"email":identity_email(token),"email_confirmed_at":"2026-01-01T00:00:00Z","user_metadata":{"username":token}}
     monkeypatch.setattr(main,"verify_token",identity)
     monkeypatch.setattr(security,"verify_token",identity)
     monkeypatch.setattr(main,"signed_url",lambda movie:"https://example.invalid/private-authorized-test")
@@ -373,7 +379,7 @@ def test_host_share_link_private_history_and_system_activity(monkeypatch):
 def test_group_wait_when_viewer_already_buffering(monkeypatch):
     Base.metadata.create_all(engine)
     def identity(token):
-        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+        return {"id":token,"email":identity_email(token),"email_confirmed_at":"2026-01-01T00:00:00Z"}
     monkeypatch.setattr(main,"verify_token",identity)
     monkeypatch.setattr(security,"verify_token",identity)
     with Session() as db:
@@ -419,7 +425,7 @@ def test_scheduled_show_auto_start_share_and_late_join(monkeypatch):
     main.join_attempts.clear()
     Base.metadata.create_all(engine)
     def fake_identity(token):
-        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+        return {"id":token,"email":identity_email(token),"email_confirmed_at":"2026-01-01T00:00:00Z"}
     monkeypatch.setattr(main,"verify_token",fake_identity);monkeypatch.setattr(security,"verify_token",fake_identity)
     with Session() as s:
         m=Movie(title="Scheduled test clip",description="",object_key="scheduled-"+str(time.time()),file_size=999,duration=120,resolution="320x180",video_codec="vp8",audio_codec="none",bitrate=1000,mime_type="video/webm",sha256="0"*64)
@@ -466,7 +472,7 @@ def test_external_sources_grants_and_metadata(monkeypatch):
     main.join_attempts.clear()
     Base.metadata.create_all(engine)
     def fake_identity(token):
-        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+        return {"id":token,"email":identity_email(token),"email_confirmed_at":"2026-01-01T00:00:00Z"}
     monkeypatch.setattr(main,"verify_token",fake_identity);monkeypatch.setattr(security,"verify_token",fake_identity)
     def fake_probe(url):
         normalized,kind=external_media.normalize(url)
@@ -524,3 +530,19 @@ def test_external_host_dns_and_container_validation(monkeypatch):
     with pytest.raises(HTTPException): x.container(b"<html>page</html>")
     assert x.container(b"\x00\x00\x00\x18ftypisom")=="video/mp4"
     assert x.container(b"RIFF0000AVI ")=="video/x-msvideo"
+
+
+def test_single_owner_identity_and_upstream_failures(monkeypatch):
+    from types import SimpleNamespace
+    import httpx
+    from fastapi import HTTPException
+    assert security.is_admin(SimpleNamespace(email="CHEENU.EXE@gmail.com",email_verified=True))
+    assert not security.is_admin(SimpleNamespace(email="cheenu.exe@gmail.com",email_verified=False))
+    assert not security.is_admin(SimpleNamespace(email="viewer@example.test",email_verified=True))
+    for status,expected in [(503,503),(429,503),(401,401)]:
+        monkeypatch.setattr(security.httpx,"get",lambda *a,**k: httpx.Response(status))
+        try:
+            security.verify_token("test")
+            assert False, "Unsuccessful provider response must not authenticate identity"
+        except HTTPException as error:
+            assert error.status_code==expected

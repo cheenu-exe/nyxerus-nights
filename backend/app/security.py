@@ -10,6 +10,10 @@ from .db import db, User
 
 bearer = HTTPBearer(auto_error=False)
 
+# This is a private, single-owner installation. The email is an identifier,
+# not a credential: only Supabase-verified identities can receive this role.
+OWNER_EMAIL = "cheenu.exe@gmail.com"
+
 def verify_token(token: str) -> dict:
     cfg = settings()
     try:
@@ -17,9 +21,16 @@ def verify_token(token: str) -> dict:
             headers={"apikey": cfg.supabase_publishable_key, "Authorization": "Bearer " + token}, timeout=8)
     except httpx.RequestError:
         raise HTTPException(503, "Authentication service unavailable")
+    if response.status_code == 429 or response.status_code >= 500:
+        raise HTTPException(503, "Authentication service temporarily unavailable")
     if response.status_code != 200:
         raise HTTPException(401, "Invalid or expired session")
-    identity = response.json()
+    try:
+        identity = response.json()
+    except ValueError:
+        raise HTTPException(503, "Authentication service temporarily unavailable")
+    if not isinstance(identity, dict):
+        raise HTTPException(503, "Authentication service temporarily unavailable")
     if not identity.get("id") or not identity.get("email"):
         raise HTTPException(401, "Invalid user")
     return identity
@@ -44,8 +55,7 @@ def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bear
     return upsert_user(s, verify_token(credentials.credentials))
 
 def is_admin(user: User | None):
-    allowed={e.strip().lower() for e in settings().admin_emails.split(",") if e.strip()}
-    return bool(len(allowed)==1 and user and user.email_verified and user.email.strip().lower() in allowed)
+    return bool(user and user.email_verified and user.email.strip().casefold() == OWNER_EMAIL)
 
 def require_admin(user: User = Depends(current_user)):
     if not is_admin(user):

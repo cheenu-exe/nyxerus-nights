@@ -134,13 +134,13 @@ def ready(s:DBSession=Depends(db)):
 
 @app.get("/api/auth/me")
 def me(user:User=Depends(current_user)):
-    return {"id":user.id,"username":user.username,"email":user.email,"admin":is_admin(user)}
+    return {"id":user.id,"username":user.username,"email":user.email,"email_verified":user.email_verified,"admin":is_admin(user)}
 
 @app.patch("/api/auth/profile")
 def profile(body:ProfileUpdate,user:User=Depends(current_user),s:DBSession=Depends(db)):
     if not body.username.strip(): raise HTTPException(422,"Username cannot be empty")
     user.username=body.username.strip();s.commit()
-    return {"id":user.id,"username":user.username,"email":user.email,"admin":is_admin(user)}
+    return {"id":user.id,"username":user.username,"email":user.email,"email_verified":user.email_verified,"admin":is_admin(user)}
 
 @app.get("/api/admin/storage")
 def storage_usage(user:User=Depends(require_admin),s:DBSession=Depends(db)):

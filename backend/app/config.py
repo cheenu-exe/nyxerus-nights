@@ -5,7 +5,6 @@ class Settings(BaseSettings):
     database_url: str
     supabase_url: str
     supabase_publishable_key: str
-    admin_emails: str = ""
     frontend_origin: str = "http://localhost:3000"
     r2_account_id: str = ""
     r2_access_key_id: str = ""

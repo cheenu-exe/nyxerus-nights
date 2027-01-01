@@ -275,3 +275,17 @@ input[type=checkbox]{width:16px;height:16px;flex:none}
 .upload-fields-collapsed{display:none}
 .upload-current{display:flex;align-items:center;gap:12px;padding:15px;background:#ffffff04;border:1px solid var(--line);border-radius:10px;min-width:0}
 .upload-current>svg{color:var(--rose)}.upload-current>div{display:grid;gap:3px;min-width:0}.upload-current strong{font-size:13px;overflow-wrap:anywhere}
+/* Startup gate: genuine readiness states, rather than an invented percentage. */
+.startup-screen{min-height:100svh;display:grid;place-items:center;padding:20px;background:radial-gradient(ellipse 75% 45% at 50% 0%,#671c2b45,transparent),var(--bg)}
+.startup-card{width:min(100%,440px);padding:28px;border:1px solid var(--line);border-radius:20px;background:var(--dialog);box-shadow:0 16px 50px #0006;display:grid;gap:17px}
+.startup-card>.brand-icon{width:48px;height:48px;border-radius:13px}
+.startup-card h1{font-size:24px;font-weight:700;line-height:1.25}
+.startup-description,.startup-footer{font-size:13px;line-height:1.6;color:var(--muted)}
+.startup-stages{display:grid;gap:12px;margin-block:3px}
+.startup-step{display:flex;gap:10px;align-items:center;color:#92929b;font-size:13px}
+.startup-step>span{width:27px;height:27px;border:1px solid var(--line);display:grid;place-items:center;border-radius:50%;flex:none}
+.startup-step.complete{color:#d4d4d8}.startup-step.complete>span{color:var(--good);background:#86efac0d;border-color:#86efac22}
+.startup-step.current{color:var(--text)}.startup-step.current>span{color:var(--rose);background:#7a1f2e22;border-color:#fda4af3d}
+.startup-point{width:6px;height:6px;background:#71717a;border-radius:50%}
+.startup-error{color:var(--rose);background:#8a24381b;border:1px solid #fda4af24;padding:12px;border-radius:9px;font-size:13px;overflow-wrap:anywhere}
+.startup-actions{display:flex;flex-wrap:wrap;gap:8px}.startup-actions>.button{flex:1}

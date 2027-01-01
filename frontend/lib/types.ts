@@ -1,5 +1,5 @@
 export type Movie={id:string;title:string;description:string;poster_url:string|null;file_size:number;duration:number;resolution:string;video_codec:string;audio_codec:string;bitrate:number;mime_type:string;sha256:string;source_kind?:string;genre?:string|null;year?:number|null;rating?:string|null};
-export type User={id:string;username:string;email:string;admin:boolean};
+export type User={id:string;username:string;email:string;email_verified?:boolean;admin:boolean};
 export type Playback={position:number;status:"playing"|"paused";rate:number;revision:number;timestamp:number};
 export type Participant={id:string;username:string;online:boolean;buffering:boolean;voice?:boolean};
 export type Message={id:string;user_id:string;username:string;text:string;kind?:"chat"|"system";created_at:string};
