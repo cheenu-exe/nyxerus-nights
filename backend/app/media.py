@@ -19,7 +19,7 @@ from .config import settings
 from .db import Movie
 
 log = logging.getLogger(__name__)
-TYPES = {".mp4": "video/mp4", ".webm": "video/webm", ".mkv": "video/x-matroska", ".mov": "video/quicktime"}
+TYPES = {".mp4": "video/mp4", ".webm": "video/webm", ".mkv": "video/x-matroska", ".mov": "video/quicktime", ".avi": "video/x-msvideo"}
 
 
 def client():
@@ -38,7 +38,7 @@ def client():
 
 
 def public_movie(m):
-    return {key: getattr(m, key) for key in ("id", "title", "description", "poster_url", "file_size", "duration", "resolution", "video_codec", "audio_codec", "bitrate", "mime_type", "sha256")}
+    return {key: getattr(m, key) for key in ("id", "title", "description", "poster_url", "file_size", "duration", "resolution", "video_codec", "audio_codec", "bitrate", "mime_type", "sha256", "source_kind", "genre", "year", "rating")}
 
 
 @dataclass

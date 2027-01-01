@@ -44,7 +44,8 @@ def current_user(credentials: HTTPAuthorizationCredentials | None = Depends(bear
     return upsert_user(s, verify_token(credentials.credentials))
 
 def is_admin(user: User | None):
-    return bool(user and user.email_verified and user.email.strip().lower() in {e.strip().lower() for e in settings().admin_emails.split(",") if e.strip()})
+    allowed={e.strip().lower() for e in settings().admin_emails.split(",") if e.strip()}
+    return bool(len(allowed)==1 and user and user.email_verified and user.email.strip().lower() in allowed)
 
 def require_admin(user: User = Depends(current_user)):
     if not is_admin(user):

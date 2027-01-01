@@ -409,3 +409,118 @@ def test_group_wait_when_viewer_already_buffering(monkeypatch):
                 assert v.receive_json()["room"]["state"]["status"]=="playing"
                 h.send_json({"type":"CLOSE"})
                 assert h.receive_json()["type"]==v.receive_json()["type"]=="CLOSED"
+
+
+def test_scheduled_show_auto_start_share_and_late_join(monkeypatch):
+    from datetime import timedelta
+    from app.db import Room, State, now
+    from app.sync import position
+    from sqlalchemy import select
+    main.join_attempts.clear()
+    Base.metadata.create_all(engine)
+    def fake_identity(token):
+        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+    monkeypatch.setattr(main,"verify_token",fake_identity);monkeypatch.setattr(security,"verify_token",fake_identity)
+    with Session() as s:
+        m=Movie(title="Scheduled test clip",description="",object_key="scheduled-"+str(time.time()),file_size=999,duration=120,resolution="320x180",video_codec="vp8",audio_codec="none",bitrate=1000,mime_type="video/webm",sha256="0"*64)
+        s.add(m);s.commit();mid=m.id
+    host={"Authorization":"Bearer host"};viewer={"Authorization":"Bearer schedule-viewer"};other={"Authorization":"Bearer schedule-other"}
+    starts=now()+timedelta(minutes=5)
+    body={"movie_id":mid,"name":"Future screening","scheduled_at":starts.isoformat()}
+    with TestClient(main.app) as c:
+        assert c.post("/api/rooms",headers=viewer,json=body).status_code==403
+        assert c.post("/api/rooms",headers=host,json={**body,"scheduled_at":now().isoformat()}).status_code==422
+        r=c.post("/api/rooms",headers=host,json=body);assert r.status_code==201,r.text
+        code=r.json()["code"];assert r.json()["started_at"] is None
+        assert c.post("/api/rooms/"+code+"/share",headers=host).json()["url"].endswith("/room/"+code)
+        assert c.get("/api/schedules",headers=other).json()==[]
+        joined=c.post("/api/rooms/"+code+"/join",headers=viewer);assert joined.status_code==200
+        assert c.get("/api/schedules",headers=viewer).json()[0]["status"]=="scheduled"
+        assert c.post("/api/rooms/"+code+"/share",headers=viewer).status_code==403
+        with c.websocket_connect("/ws/rooms/"+code,headers={"Origin":"http://localhost:3000"}) as ws:
+            ws.send_json({"token":"host"});ws.receive_json()
+            ws.send_json({"type":"PLAY","revision":0});assert ws.receive_json()["state"]["status"]=="paused"
+            ws.send_json({"type":"LEAVE"})
+        assert c.get("/api/rooms/"+code,headers=host).status_code==200
+        # Advance the real durable scheduler, without sleeping five minutes.
+        c.portal.call(main.scheduler_tick,starts+timedelta(seconds=30))
+        late=c.post("/api/rooms/"+code+"/join",headers=other).json()
+        assert late["started_at"] is not None and late["state"]["status"]=="playing"
+        with Session() as s:
+            room=s.scalar(select(Room).where(Room.room_code==code))
+            st=s.get(State,room.id)
+            assert abs(position(st,(starts+timedelta(seconds=30)).timestamp(),120)-30)<.01
+        c.portal.call(main.scheduler_tick,starts+timedelta(seconds=121))
+        c.portal.call(main.scheduler_tick,starts+timedelta(seconds=122))
+        finished=c.get("/api/rooms/"+code,headers=viewer).json()
+        assert finished["completed_at"] is not None and finished["state"]["position"]==120
+        assert sum("has started" in x["text"] for x in finished["messages"])==1
+        assert c.get("/api/schedules",headers=viewer).json()[0]["status"]=="done"
+        assert c.post("/api/rooms/"+code+"/close",headers=host).status_code==200
+
+
+def test_external_sources_grants_and_metadata(monkeypatch):
+    from app import external_media
+    from types import SimpleNamespace
+    import io
+    main.join_attempts.clear()
+    Base.metadata.create_all(engine)
+    def fake_identity(token):
+        return {"id":token,"email":token+"@example.test","email_confirmed_at":"2026-01-01T00:00:00Z"}
+    monkeypatch.setattr(main,"verify_token",fake_identity);monkeypatch.setattr(security,"verify_token",fake_identity)
+    def fake_probe(url):
+        normalized,kind=external_media.normalize(url)
+        return {"url":normalized,"source_kind":kind,"mime_type":"video/mp4","file_size":12}
+    monkeypatch.setattr(external_media,"probe",fake_probe)
+    class FakeResponse(io.BytesIO):
+        status=206
+        def getheader(self,name,default=None):
+            return {"Content-Length":"12","Content-Range":"bytes 0-11/12"}.get(name,default)
+    monkeypatch.setattr(external_media,"open_range",lambda url,byte_range:(SimpleNamespace(close=lambda:None),FakeResponse(b"0123456789ab")))
+    admin={"Authorization":"Bearer host"};viewer={"Authorization":"Bearer external-viewer"}
+    url="https://drive.google.com/file/d/testFileId012/view"
+    payload={"url":url,"title":"Authorized source","duration":120,"rights_confirmed":True,"genre":"Documentary","year":2026,"rating":"General"}
+    with TestClient(main.app) as c:
+        assert c.post("/api/movies/external/probe",headers=viewer,json={"url":url}).status_code==403
+        assert c.post("/api/movies/external",headers=viewer,json=payload).status_code==403
+        assert c.post("/api/movies/external",headers=admin,json={**payload,"rights_confirmed":False}).status_code==422
+        created=c.post("/api/movies/external",headers=admin,json=payload)
+        assert created.status_code==201,created.text
+        movie=created.json();mid=movie["id"]
+        assert movie["genre"]=="Documentary" and movie["year"]==2026 and movie["source_kind"]=="drive"
+        assert "source_url" not in movie and "object_key" not in movie
+        public=c.get("/api/catalog",headers=viewer).json()
+        assert any(m["id"]==mid for m in public)
+        assert all("source_url" not in m and "object_key" not in m and "sha256" not in m for m in public)
+        assert c.patch("/api/movies/"+mid,headers=viewer,json={"title":"bad"}).status_code==403
+        updated=c.patch("/api/movies/"+mid,headers=admin,json={"title":"New title","genre":"Education","year":2025})
+        assert updated.json()["genre"]=="Education"
+        code=c.post("/api/rooms",headers=admin,json={"movie_id":mid}).json()["code"]
+        assert c.post("/api/media/"+mid+"/authorize",headers=viewer,json={"room_code":code}).status_code==403
+        assert c.get("/api/media/"+mid+"/stream",params={"grant":"invalid"}).status_code==403
+        assert c.post("/api/rooms/"+code+"/join",headers=viewer).status_code==200
+        grant=c.post("/api/media/"+mid+"/authorize",headers=viewer,json={"room_code":code}).json()["url"]
+        assert "google" not in grant and grant.startswith("/api/media/")
+        head=c.head(grant);assert head.status_code==200 and head.headers["content-length"]=="12"
+        streamed=c.get(grant,headers={"Range":"bytes=0-11"})
+        assert streamed.status_code==206 and streamed.content==b"0123456789ab"
+        assert c.get(grant,headers={"Range":"bytes=0-1,4-5"}).status_code==416
+        assert c.delete("/api/movies/"+mid,headers=admin).status_code==409
+        assert c.post("/api/rooms/"+code+"/close",headers=admin).status_code==200
+        assert c.get(grant).status_code==403
+        assert c.delete("/api/movies/"+mid,headers=admin).status_code==200
+
+
+def test_external_host_dns_and_container_validation(monkeypatch):
+    from app import external_media as x
+    import pytest,socket
+    from fastapi import HTTPException
+    for url in ["http://drive.google.com/file/d/01234567890/view","https://127.0.0.1/video.mp4","https://drive.google.com.evil.test/a","https://user@drive.google.com/a","https://drive.google.com:8443/a"]:
+        with pytest.raises(HTTPException): x.check_url(url)
+    url,kind=x.normalize("https://www.dropbox.com/scl/fi/id/file.mp4?rlkey=abc&dl=0")
+    assert kind=="dropbox" and "raw=1" in url and "rlkey=abc" in url
+    monkeypatch.setattr(socket,"getaddrinfo",lambda *args,**kwargs:[(2,1,6,"",("127.0.0.1",443))])
+    with pytest.raises(HTTPException): x.public_address("drive.google.com")
+    with pytest.raises(HTTPException): x.container(b"<html>page</html>")
+    assert x.container(b"\x00\x00\x00\x18ftypisom")=="video/mp4"
+    assert x.container(b"RIFF0000AVI ")=="video/x-msvideo"

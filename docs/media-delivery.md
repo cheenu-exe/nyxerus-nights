@@ -3,7 +3,7 @@ The backend validates the original upload with FFprobe, calculates SHA-256 and u
 
 Browser playback uses a short-lived signed R2 GET URL. Configure byte-range support and CORS and confirm partial response behavior with a real object. Reauthorization periodically refreshes the source and playback state corrects the playhead.
 
-Prefer source MP4 H.264/AAC for broad browser compatibility; WebM, MOV and MKV support varies. Unsupported formats display a browser playback error. No adaptive bitrate conversion is performed in this implementation. Do not upload content without authorization.
+Prefer source MP4 H.264/AAC for broad browser compatibility; WebM and MOV support varies. MKV and AVI use WebAssembly demuxing and browser WebCodecs when available, with a timestamped canvas and Web Audio track; incompatible codecs show an error or clear audio warning. No adaptive bitrate conversion is performed in this implementation. Do not upload or share content without authorization. External and MKV/AVI streams use the membership-checked byte-range proxy; source URLs never appear in the public catalog. External source duration is admin-supplied, codec/resolution unknown, and bitrate is an estimate from the file size/duration. The Range proxy is limited to supported video containers and validated HTTPS storage. It is not a general URL relay.
 
 
 ## Upload progress

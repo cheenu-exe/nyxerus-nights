@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     r2_access_key_id: str = ""
     r2_secret_access_key: str = ""
     r2_bucket: str = ""
+    external_media_hosts: str = ""
     turn_url: str = ""
     turn_shared_secret: str = ""
     signed_url_seconds: int = 900

@@ -255,3 +255,28 @@ input[type=range]{accent-color:#c3a9f0;cursor:pointer}
 .system-message{text-align:center;color:var(--muted);font-size:11px;padding:6px 10px;line-height:1.4;overflow-wrap:anywhere}
 @media(max-width:700px){.room-code-bar{flex-wrap:wrap;gap:7px}.room-code-buttons{flex:1;justify-content:flex-end}.room-code-buttons .button{white-space:nowrap}.playback-statuses{max-width:100%;justify-content:flex-start}.movie-info{flex-wrap:wrap}.recent-row{grid-template-columns:1fr}.recent-section{margin-top:24px}}
 @media(max-width:460px){.share-code-panel{grid-template-columns:minmax(0,1fr)}.share-code-panel input{text-align:center}.share-code-panel .button{width:100%;justify-content:center}}
+
+/* Cinema scheduling and authorized storage sources */
+.section-actions,.movie-card-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.movie-card-actions{justify-content:space-between;margin-top:4px}
+.movie-card-actions .button{font-size:12px;padding:5px 0}
+.source-picker{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:5px;border:1px solid var(--line);background:#110d19;border-radius:10px}
+.source-picker button{display:flex;justify-content:center;align-items:center;gap:6px;padding:10px 5px;border:0;border-radius:7px;background:transparent;color:var(--muted);font-size:13px;font-weight:600}
+.source-picker button.selected{background:#35264b;color:#e0cafa}
+.metadata-fields{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1fr);gap:8px}
+.metadata-fields input{min-width:0;width:100%}
+.verified-link{display:flex;align-items:center;gap:7px;color:var(--good)!important;padding:8px;border:1px solid #355744;border-radius:8px;font-size:12px}
+.schedule-list{display:grid;gap:9px}
+.schedule-card{display:flex;align-items:center;gap:14px;min-width:0;padding:15px;border:1px solid var(--line);background:#1b1626;border-radius:13px}
+.schedule-icon{display:grid;place-items:center;width:48px;height:48px;flex-shrink:0;background:#312344;color:var(--accent2);border-radius:11px}
+.schedule-info{flex:1;min-width:0;display:grid;gap:5px}.schedule-info strong{white-space:normal;overflow-wrap:anywhere}.schedule-info small{color:var(--muted);font-size:12px}
+.schedule-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.schedule-actions .button{font-size:12px;padding:8px 12px}
+.past-shows{margin-top:14px;color:var(--muted);font-size:13px}.past-shows summary{cursor:pointer}.past-shows>div{display:flex;justify-content:space-between;gap:10px;margin-top:10px;padding:10px;background:#1b1626;border-radius:8px}
+.container-canvas{width:100%;height:100%;object-fit:contain;max-width:100%;max-height:100%;display:block}
+.container-audio{position:absolute;right:12px;top:12px;z-index:5}
+.scheduled-overlay{position:absolute;inset:0 0 70px;background:#0e0919c7;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:8px;z-index:2;text-align:center;padding:12px;color:var(--accent2)}
+.scheduled-overlay strong{font-size:clamp(14px,3vw,26px);color:#f5efff}
+@media(max-width:700px){.schedule-card{flex-wrap:wrap;gap:10px}.schedule-actions{width:100%;justify-content:flex-start}.schedule-actions .button{flex:1}.section-actions{justify-content:flex-end}.metadata-fields{grid-template-columns:1fr 1fr}.metadata-fields>label:first-child{grid-column:1/-1}.past-shows>div{flex-direction:column;gap:3px}}
+
+.scheduled-overlay{background:#120e1eeb}.schedule-card .card-room-code{color:var(--accent2)}

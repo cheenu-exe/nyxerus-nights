@@ -1,0 +1,5 @@
+import { mkdir, copyFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+await mkdir(new URL("../public/wasm/", import.meta.url), { recursive: true });
+await copyFile(require.resolve("web-demuxer/wasm"), new URL("../public/wasm/web-demuxer.wasm", import.meta.url));

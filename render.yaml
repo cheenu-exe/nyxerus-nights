@@ -28,3 +28,5 @@ services:
         sync: false
       - key: TURN_SHARED_SECRET
         sync: false
+      - key: EXTERNAL_MEDIA_HOSTS
+        sync: false
