@@ -431,6 +431,26 @@ def recent_history(user:User=Depends(current_user),s:DBSession=Depends(db)):
     return result
 
 
+@app.get("/api/bootstrap")
+def bootstrap(response:Response,user:User=Depends(current_user),s:DBSession=Depends(db)):
+    """Load a complete signed-in dashboard using one verified identity and DB session."""
+    response.headers["Cache-Control"]="private, no-store"
+    identity=me(user)
+    result={"user":identity,"rooms":[],"history":[],"schedules":[],"movies":[],"storage":None}
+    if not user.email_verified:
+        return result
+    result["rooms"]=my_rooms(user,s)
+    result["history"]=recent_history(user,s)
+    result["schedules"]=schedules(user,s)
+    records=s.scalars(select(Movie).order_by(Movie.created_at.desc())).all()
+    if identity["admin"]:
+        result["movies"]=[public_movie(m) for m in records]
+        result["storage"]={"movie_count":len(records),"total_bytes":sum(m.file_size for m in records if m.source_kind=="private")}
+    else:
+        result["movies"]=[{k:v for k,v in public_movie(m).items() if k not in ("sha256","source_kind")} for m in records]
+    return result
+
+
 @app.post("/api/media/{movie_id}/authorize")
 def authorize(movie_id:str,body:Authorize,user:User=Depends(current_user),s:DBSession=Depends(db)):
     room=get_room(s,body.room_code);member(s,room,user.id)

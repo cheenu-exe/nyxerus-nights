@@ -4,25 +4,29 @@ import {useEffect,useRef,useState,useCallback} from "react";
 import {ArrowRight,Check,Clapperboard,Film,Headphones,Library,Link2,LoaderCircle,LogOut,Plus,Search,Settings2,Upload,Users,X,HardDrive,FileVideo,Clock,Play,Info,CalendarClock,Cloud,Trash2,Copy,Pencil,BadgeCheck,ShieldCheck,MessageCircle,Zap,RefreshCw} from "lucide-react";
 import type {Session} from "@supabase/supabase-js";
 import {supabase,api,uploadWithProgress,UploadHttpError,ApiHttpError} from "../lib/api";
-import {backendReady,retryRead,type StartupPhase} from "../lib/bootstrap";
+import {backendReady,retryRead,STARTUP_TIMEOUT_MS,type StartupPhase,type BootstrapData,type StartupRetry} from "../lib/bootstrap";
 import {Movie,Room,RoomMode,RoomSummary,User,RecentMovie,ScheduledShow,formatTime} from "../lib/types";
 import {normalizeRoomCode,formatRoomCode,roomPath,codeFromRoomInput} from "../lib/rooms";
 import WatchRoom from "../components/WatchRoom";
 import UploadProgress,{type UploadStatus,type StorageProgress} from "../components/UploadProgress";
 
 type Modal="auth"|"join"|"create"|"upload"|"profile"|"details"|"edit"|null;
-type StartupState={key:string;status:"loading"|"ready"|"error";phase:StartupPhase;retrying:boolean;message?:string};
+type StartupState={key:string;status:"loading"|"ready"|"error";phase:StartupPhase;retrying:boolean;message?:string;startedAt:number;retry?:StartupRetry;combined?:boolean};
 const STARTUP_STAGES: {id:StartupPhase;label:string}[]=[{id:"backend",label:"Connecting to the backend"},{id:"account",label:"Verifying your account & permissions"},{id:"dashboard",label:"Loading rooms and movie library"},{id:"room",label:"Restoring your room"}];
 
-function StartupScreen({phase,retrying,error,signedIn,onRetry,onSignOut}:{phase:StartupPhase;retrying:boolean;error?:string;signedIn:boolean;onRetry:()=>void;onSignOut:()=>void}){
- const stages=STARTUP_STAGES.slice(0,signedIn?(phase==="room"?4:3):1);
+function StartupScreen({phase,retrying,error,signedIn,onRetry,onSignOut,startedAt,retry,combined}:{phase:StartupPhase;retrying:boolean;error?:string;signedIn:boolean;onRetry:()=>void;onSignOut:()=>void;startedAt?:number;retry?:StartupRetry;combined?:boolean}){
+ const [now,setNow]=useState(Date.now());
+ useEffect(()=>{if(error)return;setNow(Date.now());const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer)},[startedAt,error]);
+ const elapsed=startedAt?Math.max(0,Math.floor((now-startedAt)/1000)):0;
+ const stages=combined&&signedIn?[{id:"backend" as const,label:"Connecting & loading your dashboard"},...(phase==="room"?[{id:"room" as const,label:"Restoring your room"}]:[])]:STARTUP_STAGES.slice(0,signedIn?(phase==="room"?4:3):1);
  const index=stages.findIndex(s=>s.id===phase);
  return <main className="startup-screen"><section className="startup-card" aria-busy={!error}>
   <span className="brand-icon"><Clapperboard size={26}/></span>
   <h1>{error?"Couldn't open Nyxerus Nights":"Opening Nyxerus Nights"}</h1>
-  <p className="startup-description">{error?"Your dashboard stays hidden until the server can confirm your access.":retrying?"The server is taking a little longer. Retrying automatically…":signedIn?"Getting your account, rooms and library ready.":"Connecting to the server…"}</p>
+  <p className="startup-description">{error?"Your dashboard stays hidden until the server can confirm your access.":retrying?"The server is taking longer than expected. Retrying automatically…":signedIn?"Getting your account, permissions and library ready.":"Connecting to the server…"}</p>
   <div className="startup-stages">{stages.map((step,i)=><div key={step.id} className={"startup-step "+(i<index?"complete":i===index?"current":"")}><span>{i<index?<Check size={17}/>:i===index&&!error?<LoaderCircle className="spin" size={17}/>:<span className="startup-point"/>}</span>{step.label}</div>)}</div>
-  {error?<><p className="startup-error" role="alert">{error}</p><div className="startup-actions"><button className="button primary" onClick={onRetry}><RefreshCw size={16}/> Retry connection</button>{signedIn&&<button className="button subtle" onClick={onSignOut}><LogOut size={16}/> Sign out</button>}</div></>:<p className="startup-footer" role="status">{retrying?"Waiting for a response from the server.":"Please wait until the connection is ready."}</p>}
+  {retrying&&retry&&<p className="startup-retry" role="status">{retry.reason} Retrying · attempt {retry.attempt+1}</p>}
+  {error?<><p className="startup-error" role="alert">{error}</p><div className="startup-actions"><button className="button primary" onClick={onRetry}><RefreshCw size={16}/> Retry connection</button>{signedIn&&<button className="button subtle" onClick={onSignOut}><LogOut size={16}/> Sign out</button>}</div></>:<><div className="startup-footer"><span role="status">{elapsed>=15?"Render may be waking from sleep.":"Waiting for the server."}</span><span className="startup-elapsed">{Math.floor(elapsed/60)}:{String(elapsed%60).padStart(2,"0")} elapsed</span></div>{signedIn&&elapsed>=8&&<button className="button text-button" onClick={onSignOut}><LogOut size={15}/> Sign out</button>}</>}
  </section></main>;
 }
 
@@ -87,35 +91,49 @@ export default function NightsApp({incomingCode=""}:{incomingCode?:string}){
  useEffect(()=>{
   if(loading||authError)return;
   const controller=new AbortController(),signal=controller.signal;
-  let phase:StartupPhase="backend";
-  const update=(status:StartupState["status"],retrying=false,message?:string)=>{if(!signal.aborted)setStartup({key:sessionKey,status,phase,retrying,message})};
+  let phase:StartupPhase="backend",combined=sessionKey!=="guest";
+  const startedAt=Date.now(),deadline=startedAt+STARTUP_TIMEOUT_MS;
+  const update=(status:StartupState["status"],retrying=false,message?:string,retry?:StartupRetry)=>{if(!signal.aborted)setStartup({key:sessionKey,status,phase,retrying,message,startedAt,retry,combined})};
   const step=(next:StartupPhase)=>{phase=next;update("loading")};
-  const read=<T,>(fn:(signal:AbortSignal)=>Promise<T>)=>retryRead(fn,signal,()=>update("loading",true));
+  const read=<T,>(fn:(signal:AbortSignal)=>Promise<T>)=>retryRead(fn,signal,info=>update("loading",true,undefined,info),deadline);
   const get=<T,>(path:string,requestSignal:AbortSignal)=>api<T>(path,tokenRef.current||"",{signal:requestSignal,cache:"no-store"});
   // Each account is loaded independently. Do not render a partial dashboard or
   // reuse another account's permissions while its own role is being checked.
   update("loading");
   setUser(null);setMovies([]);setRooms([]);setRecent([]);setShows([]);setStorage(null);setSelected(null);setRoom(null);
   async function load(){
-   await read(backendReady);
+   if(sessionKey==="guest"){await read(backendReady);if(!signal.aborted)update("ready");return}
+   // A successful authenticated bootstrap proves that the backend, auth provider
+   // and database are ready. Skip the redundant health probe and repeated
+   // Supabase user lookups for the individual dashboard endpoints.
+   let snapshot:BootstrapData;
+   try{snapshot=await read(s=>get<BootstrapData>("/api/bootstrap",s))}
+   catch(e){
+    if(signal.aborted)return;
+    if(!(e instanceof ApiHttpError)||e.status!==404)throw e;
+    // Frontend and backend deploy independently; keep old Render builds usable.
+    combined=false;step("account");
+    const identity=await read(s=>get<User>("/api/auth/me",s));
+    if(signal.aborted)return;
+    if(identity.id!==session?.user.id||typeof identity.admin!=="boolean")throw new Error("The server could not confirm your account. Sign in again.");
+    snapshot={user:identity,rooms:[],history:[],schedules:[],movies:[],storage:null};
+    if(identity.email_verified!==false){
+     step("dashboard");
+     const [rooms,history,schedules,movies,storage]=await read(s=>Promise.all([
+      get<RoomSummary[]>("/api/rooms",s),get<RecentMovie[]>("/api/history",s),get<ScheduledShow[]>("/api/schedules",s),
+      get<Movie[]>(identity.admin?"/api/movies":"/api/catalog",s),
+      identity.admin?get<{movie_count:number;total_bytes:number}>("/api/admin/storage",s):Promise.resolve(null)
+     ]));
+     snapshot={user:identity,rooms,history,schedules,movies,storage};
+    }
+   }
    if(signal.aborted)return;
-   if(sessionKey==="guest"){update("ready");return}
-   step("account");
-   const u=await read(s=>get<User>("/api/auth/me",s));
-   if(signal.aborted)return;
-   if(u.id!==session?.user.id||typeof u.admin!=="boolean")throw new Error("The server could not confirm your account. Sign in again.");
-   // Unverified identities have no catalog or room access. Show the verified
-   // account state without treating an expected catalog 403 as a startup error.
+   const {user:u,rooms:r,history:h,schedules:sh,movies:m,storage:space}=snapshot;
+   if(!u||u.id!==session?.user.id||typeof u.admin!=="boolean")throw new Error("The server could not confirm your account. Sign in again.");
    if(u.email_verified===false){
     setUser(u);setUsername(u.username);setModal(null);update("ready");return;
    }
-   step("dashboard");
-   const [r,h,sh,m,space]=await read(s=>Promise.all([
-    get<RoomSummary[]>("/api/rooms",s),get<RecentMovie[]>("/api/history",s),get<ScheduledShow[]>("/api/schedules",s),
-    get<Movie[]>(u.admin?"/api/movies":"/api/catalog",s),
-    u.admin?get<{movie_count:number;total_bytes:number}>("/api/admin/storage",s):Promise.resolve(null)
-   ]));
-   if(signal.aborted)return;
+   if(![r,h,sh,m].every(Array.isArray)||u.admin&&!space)throw new Error("The backend returned incomplete dashboard data. Retry the connection.");
    let saved:{code:string;userId:string}|null=null;
    try{saved=JSON.parse(sessionStorage.getItem("nyxerus-active-room")||"null")}catch{}
    const requested=requestedRoom.current;
@@ -275,7 +293,7 @@ export default function NightsApp({incomingCode=""}:{incomingCode?:string}){
  if(loading)return <div className="loading-screen" role="status"><Clapperboard size={36}/><span>Opening Nyxerus Nights…</span></div>;
  if(authError||!startupReady||signedIn&&!user){
   const current=startup?.key===sessionKey?startup:null;
-  return <StartupScreen phase={current?.phase||"backend"} retrying={!!current?.retrying} error={authError||(current?.status==="error"?current.message:undefined)} signedIn={signedIn} onRetry={()=>{if(authError){location.reload();return}setStartup(null);setStartupRetry(v=>v+1)}} onSignOut={()=>void signOut()}/>;
+  return <StartupScreen phase={current?.phase||"backend"} retrying={!!current?.retrying} retry={current?.retry} startedAt={current?.startedAt} combined={current?.combined??signedIn} error={authError||(current?.status==="error"?current.message:undefined)} signedIn={signedIn} onRetry={()=>{if(authError){location.reload();return}setStartup(null);setStartupRetry(v=>v+1)}} onSignOut={()=>void signOut()}/>;
  }
  if(room&&token&&user&&user.id===session?.user.id)return <WatchRoom initial={room} token={token} user={user} movies={admin?movies:[]} onExit={exit}/>;
  const visibleShows=shows.filter(s=>s.status==="scheduled"||s.status==="live");

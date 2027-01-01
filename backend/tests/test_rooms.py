@@ -546,3 +546,39 @@ def test_single_owner_identity_and_upstream_failures(monkeypatch):
             assert False, "Unsuccessful provider response must not authenticate identity"
         except HTTPException as error:
             assert error.status_code==expected
+
+
+def test_dashboard_bootstrap_uses_one_verified_identity(monkeypatch):
+    from collections import Counter
+    calls=Counter()
+    def verify(token):
+        calls[token]+=1
+        return {"id":token,"email":identity_email(token),
+                "email_confirmed_at":None if token=="unverified" else "2026-01-01T00:00:00Z",
+                "user_metadata":{"admin":True,"username":token}}
+    monkeypatch.setattr(security,"verify_token",verify)
+    with TestClient(main.app) as c:
+        assert c.get("/api/bootstrap").status_code==401
+        for token in ("host","viewer","unverified"):
+            headers={"Authorization":"Bearer "+token}
+            response=c.get("/api/bootstrap",headers=headers)
+            assert response.status_code==200 and "no-store" in response.headers["Cache-Control"]
+            assert calls[token]==1
+            payload=response.json()
+            assert payload["user"]["id"]==token
+            assert payload["user"]["admin"]==(token=="host")
+            assert payload["user"]["email_verified"]==(token!="unverified")
+            if token=="unverified":
+                assert all(payload[k]==[] for k in ("rooms","history","schedules","movies"))
+                assert payload["storage"] is None
+                continue
+            assert payload["rooms"]==c.get("/api/rooms",headers=headers).json()
+            assert payload["history"]==c.get("/api/history",headers=headers).json()
+            assert payload["schedules"]==c.get("/api/schedules",headers=headers).json()
+            if token=="host":
+                assert payload["movies"]==c.get("/api/movies",headers=headers).json()
+                assert payload["storage"]==c.get("/api/admin/storage",headers=headers).json()
+            else:
+                assert payload["storage"] is None
+                assert payload["movies"]==c.get("/api/catalog",headers=headers).json()
+                assert all("sha256" not in m and "source_kind" not in m for m in payload["movies"])
